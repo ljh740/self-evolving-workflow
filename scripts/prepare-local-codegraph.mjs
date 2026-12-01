@@ -5,7 +5,7 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // 固定本 fork 的集成提交，避免远端分支移动导致本机构建漂移。
-const sdkCommit = '3d36970ba7226f14f8689fda9f833f973b0177fa';
+const sdkCommit = 'b1225a37b685d78f26502d86b899ce4057d340d1';
 const root = fileURLToPath(new URL('../ref/codegraph', import.meta.url));
 const repo = 'https://github.com/ljh740/codegraph.git';
 function run(command, args, { input, capture = false, allowFailure = false, cwd = root } = {}) {
