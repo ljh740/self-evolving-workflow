@@ -2,6 +2,20 @@
 
 All notable changes to `self-evolving-workflow` are documented in this file.
 
+## [Unreleased]
+
+- Bind local workflow Skills to immutable snapshots without requiring commits in business repositories.
+- Preserve graph relationship evidence and return absent paths without a formatting error.
+
+- Discover SDK-provided Apple modules before Symbol Graph extraction, avoiding repeated attempts to extract third-party project dependencies.
+
+- Ignore empty legacy learning templates from both spec-add and maestro-spec while preserving real lessons.
+- Prioritize applicable constraints using bilingual category hints and query matches before applying context budgets, retaining unmatched constraints and explicit overflow IDs.
+- Normalize hook concurrency test paths so recovery gates work on macOS symlinked temporary directories.
+
+- Upgrade the bundled CodeGraph SDK to 1.6.4 and support explicitly selecting a local build with `EVOLVE_CODEGRAPH_PATH`; `code backend` reports the selected implementation.
+- Add a reproducible local setup for the pinned generated-header and Apple Symbol Graph fixes.
+
 ## [0.5.0] - 2026-11-24
 
 ### Highlights

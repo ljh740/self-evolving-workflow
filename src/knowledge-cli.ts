@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CodeGraph } from './code.js';
+import { codeGraphBackend } from './codegraph-sdk.js';
 import {
   configureMemory, installCodexMemoryHook, memoryModelSettings,
   parseMemoryHosts,
@@ -86,6 +87,7 @@ export function knowledgeHelp(invocation: 'evolve' = 'evolve') {
   kb harvest session|conversation|skill|receipt|scan <id>
                                            Extract review candidates (--project)
   kb candidates show|route|publish <id>     Inspect, route or publish reviewed candidates
+  code backend                             Show the selected CodeGraph SDK and version
   code build|sync                          Build or update the project code graph
   code search <query>                      Find code symbols
   code graph <id> [to-id]                   Follow callers/callees or trace a path (--direction, --depth)
@@ -926,6 +928,7 @@ export async function runKnowledgeCli(argv: string[], invocation: 'evolve' = 'ev
       if (action === 'ingest') return print(await wiki.ingest(requireText(args[0], 'source file'), { llm: modelClient(), propose: values.propose }));
     }
     if (command === 'code') {
+      if (action === 'backend') return print(codeGraphBackend(root));
       const code = new CodeGraph(root, { autoRefresh: true });
       const formatGraphList = (items: RawCodeGraphItem[]) => {
         if (verbose) return items;
@@ -976,6 +979,10 @@ export async function runKnowledgeCli(argv: string[], invocation: 'evolve' = 'ev
               if (direction !== 'callers' && direction !== 'callees') throw new InputError('direction must be callers or callees');
               return code.neighbors(requireText(args[0], 'symbol id'), direction, numberOption(values.depth, 'depth') ?? 1);
             })();
+          if (raw === null) {
+            if (format === 'compact') { process.stdout.write('(no path)\n'); return; }
+            return print(null);
+          }
           const formatted = formatGraphList(raw as unknown as RawCodeGraphItem[]);
           if (format === 'compact') {
             process.stdout.write(renderCodeSearchCompact({ results: formatted as Array<Record<string, unknown>> }));
@@ -995,6 +1002,10 @@ export async function runKnowledgeCli(argv: string[], invocation: 'evolve' = 'ev
         }
         case 'trace': {
           const raw = await code.trace(requireText(args[0], 'from id'), requireText(args[1], 'to id'));
+          if (raw === null) {
+            if (format === 'compact') { process.stdout.write('(no path)\n'); return; }
+            return print(null);
+          }
           const formatted = formatGraphList(raw as unknown as RawCodeGraphItem[]);
           if (format === 'compact') {
             process.stdout.write(renderCodeSearchCompact({ results: formatted as Array<Record<string, unknown>> }));
@@ -1003,7 +1014,7 @@ export async function runKnowledgeCli(argv: string[], invocation: 'evolve' = 'ev
           return print(formatted);
         }
         default:
-          throw new InputError(`Unknown code command: ${action ?? ''}. Expected build, sync, search, graph, callers, callees or trace`);
+          throw new InputError(`Unknown code command: ${action ?? ''}. Expected backend, build, sync, search, graph, callers, callees or trace`);
       }
     }
     if (command === 'kb' && (action === 'harvest' || action === 'candidates')) {

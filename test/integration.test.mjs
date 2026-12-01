@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,7 +17,7 @@ import {
 } from 'self-evolving-workflow';
 
 const execute = promisify(execFile);
-const suiteHome = await mkdtemp(join(tmpdir(), 'evolve-integration-home-'));
+const suiteHome = await realpath(await mkdtemp(join(tmpdir(), 'evolve-integration-home-')));
 const suiteEnv = { ...process.env, HOME: suiteHome, USERPROFILE: suiteHome };
 after(() => rm(suiteHome, { recursive: true, force: true }));
 const run = (file, args, options = {}) => execute(file, args, { ...options,
@@ -26,7 +26,7 @@ const cli = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
 const workflowCli = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
 
 async function temp(t, close = async () => {}) {
-  const root = await mkdtemp(join(tmpdir(), 'agent-memory-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-memory-')));
   t.after(async () => {
     await close();
     await rm(root, { recursive: true, force: true });
@@ -349,6 +349,23 @@ test('legacy Wiki migration is previewable, idempotent, and preserves constraint
   assert.notEqual(await readFile(migratedCurrent, 'utf8'), canonical);
   assert.deepEqual((await constrained('arch', 'sensor')).map(rule => rule.title), ['Current']);
   assert.ok((await cliJson(root, ...args, '--apply')).entries.every(row => row.existing));
+});
+
+test('legacy learning templates are excluded without discarding real lessons', async t => {
+  const legacy = await temp(t);
+  const root = await temp(t);
+  const specs = join(legacy, '.workflow', 'specs');
+  await mkdir(specs, { recursive: true });
+  for (const command of ['maestro-spec', 'spec-add']) {
+    const seed = `# Learnings\r\n\r\nAdd entries with: \`/${command} learning <description>\`\r\n\r\n## Entries\r\n`;
+    await writeFile(join(specs, 'learnings.md'), seed);
+    assert.equal((await cliJson(root, 'kb', 'import', legacy)).entries.length, 0);
+    await writeFile(join(specs, 'learnings.md'), seed + '\nKeep asynchronous callbacks on the main thread.\n');
+    assert.equal((await cliJson(root, 'kb', 'import', legacy)).entries.length, 1);
+    await writeFile(join(specs, 'learnings.md'), seed + '\n<spec-entry title="Thread boundary">Keep UI updates on the main thread.</spec-entry>\n');
+    const preview = await cliJson(root, 'kb', 'import', legacy);
+    assert.equal(preview.entries.length, 1);
+  }
 });
 
 test('legacy Knowhow migration resolves Maestro lifecycle IDs and multiple predecessors', async t => {

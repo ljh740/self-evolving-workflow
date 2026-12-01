@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { posix } from 'node:path';
+import { posix, resolve, join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { localSkillRoots, readSnapshotFile, skillBindingMode, snapshotRevision, snapshotSkill } from './workflow-snapshots.js';
 import { parseDocument } from 'yaml';
 import { InputError, requireText } from './common.js';
 import { isWikiCategory, type WikiCategory } from './wiki-entry.js';
@@ -80,6 +82,7 @@ function treeMember(root: string, commit: string, path: string) {
 }
 
 export function workflowBlob(root: string, commit: string, path: string) {
+  if (snapshotRevision.test(commit)) return readSnapshotFile(root, commit, path);
   const member = treeMember(root, commit, path);
   if (member.type !== 'blob') throw new InputError('Expected a regular workflow file: ' + path);
   return git(root, 'cat-file', 'blob', member.object);
@@ -173,20 +176,36 @@ function parseProfileTags(value: unknown): string[] | undefined {
   return undefined;
 }
 
-export function bindWorkflowSkill(root: string, command: string, commit = workflowHead(root)): WorkflowSkill {
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(command) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) {
+export function bindWorkflowSkill(root: string, command: string, commit?: string): WorkflowSkill {
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(command) || (commit !== undefined && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit))) {
     throw new InputError('Invalid Skill command or Git commit');
   }
   const name = workflowName(command);
   const mode = odyssey.get(name);
   const expectedId = mode ? 'ew-odyssey' : name;
   const isStep = internal.has(name);
-  let matched = findWorkflowPackageTree(root, commit, isStep ? name : expectedId, isStep);
+  const bindingMode = commit ? 'git' : skillBindingMode(root);
+  if (!commit && bindingMode !== 'local') {
+    try { commit = workflowHead(root); }
+    catch (error) { if (bindingMode === 'git') throw error; }
+  }
+  let matched = commit && bindingMode !== 'local'
+    ? findWorkflowPackageTree(root, commit, isStep ? name : expectedId, isStep) : undefined;
   const oldName = historicalWorkflowName(expectedId);
-  if (!matched && oldName) {
+  if (!matched && commit && bindingMode !== 'local' && oldName) {
     matched = findWorkflowPackageTree(root, commit, oldName, isStep, true);
   }
-  if (!matched) {
+  if (!matched && bindingMode !== 'git') {
+    const suffix = isStep ? 'ew-orchestrate/steps/' + name : expectedId;
+    const source = localSkillRoots(root, projectSkillRoots).map(base => join(base, suffix))
+      .find(path => existsSync(join(path, 'SKILL.md')));
+    if (source) {
+      const snapshot = snapshotSkill(root, source);
+      commit = snapshot.revision;
+      matched = { packagePath: snapshot.packagePath, tree: { type: 'tree', object: snapshot.digest } };
+    }
+  }
+  if (!matched || !commit) {
     const fallbackPath = isStep ? 'skills/ew-orchestrate/steps/' + name : 'skills/' + expectedId;
     throw new InputError('Workflow package is unavailable: ' + fallbackPath);
   }
@@ -227,4 +246,9 @@ export function bindWorkflowSkill(root: string, command: string, commit = workfl
   };
   for (const link of links) readWorkflowLink(root, skill, entry, link);
   return skill;
+}
+
+export function workflowSkillEntryPath(root: string, skill: WorkflowSkill) {
+  const path = skill.package_path + '/' + skill.entry;
+  return snapshotRevision.test(skill.commit) ? resolve(root, path) : path;
 }

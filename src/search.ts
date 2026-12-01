@@ -9,7 +9,7 @@ import { InputError, NotFoundError, pageOffset, pagination, requireText, searchL
 import type { KnowledgeFilters, KnowledgeKind, KnowledgeRecord, KnowledgeStore } from './kb.js';
 import type { MemorySearchOptions, MemoryStore } from './memory.js';
 import type { Wiki, WikiSearchOptions } from './wiki.js';
-import type { WikiContext } from './wiki-entry.js';
+import type { WikiCategory, WikiContext } from './wiki-entry.js';
 import type { KnowledgeReads } from './knowledge-reads.js';
 import { rrfMerge } from './upstream/search-utils.js';
 import { applyBoundedExploration } from './knowledge-decay.js';
@@ -322,6 +322,17 @@ function fuseSearchLists(lists: UnifiedSearchHit[][]): UnifiedSearchHit[] {
     .sort((left, right) => right.score - left.score || hitKey(left).localeCompare(hitKey(right)));
 }
 
+// 分类提示仅影响展示优先级，不充当 task/path/category 适用范围过滤器。
+const constraintCategoryHints: Record<WikiCategory, RegExp> = {
+  coding: /编码|编程|代码规范|\bcoding\b/i,
+  arch: /架构|\barchitecture\b/i,
+  debug: /调试|排错|\bdebug(?:ging)?\b/i,
+  test: /测试|\btest(?:s|ing)?\b/i,
+  review: /审查|评审|\breview\b/i,
+  learning: /学习|经验|\blearning\b/i,
+  ui: /界面|交互设计|\bui\b/i,
+};
+
 function applyConstraintBudget<T extends { id: string; title: string; content: string }>(
   items: readonly T[],
   maxItems: number,
@@ -389,7 +400,7 @@ export async function unifiedSearch(
   if (useCode && page !== 1) {
     throw new InputError('Code search does not support pagination; use --from kb or refine the query');
   }
-  const kinds = options.kind ? [options.kind] : mode === 'context' ? (['reference', 'episodic'] as const) : knowledgeKinds;
+  const kinds = options.kind ? [options.kind] : knowledgeKinds;
   const {
     from: _from, mode: _mode, memorySession, preferredMemoryTypes, contextScope,
     constraintLimit, constraintBudgetChars, nowMs, applyDecay, trackUsage, explore,
@@ -496,6 +507,15 @@ export async function unifiedSearch(
   const allConstraints = from.includes('kb') && sources.kb && (!options.kind || options.kind === 'constraint')
     ? uniqueProjectFirst(sources.kb.constraints(constraintOptions))
     : [];
+  // 查询只决定预算内的展示顺序，不决定约束是否适用；未命中的规则仍必须保留。
+  const constraintRanks = new Map(knowledgeLists.flat()
+    .filter(hit => hit.kind === 'constraint')
+    .map((hit, index) => [hit.id, index]));
+  const hintedCategories = new Set(Object.entries(constraintCategoryHints)
+    .filter(([, pattern]) => pattern.test(text)).map(([category]) => category));
+  const categoryMatch = (hit: KnowledgeRecord) => Number(hit.categories?.some(category => hintedCategories.has(category)) ?? false);
+  allConstraints.sort((left, right) => categoryMatch(right) - categoryMatch(left) ||
+    (constraintRanks.get(left.id) ?? Infinity) - (constraintRanks.get(right.id) ?? Infinity));
   const { kept: constraints, omitted } = applyConstraintBudget(allConstraints, maxConstraints, maxConstraintChars);
   const rawReferences = merged.filter((hit): hit is KnowledgeRecord & { score: number } => hit.source === 'kb' && hit.kind === 'reference');
   const rawEpisodic = merged.filter((hit): hit is KnowledgeRecord & { score: number } => hit.source === 'kb' && hit.kind === 'episodic');

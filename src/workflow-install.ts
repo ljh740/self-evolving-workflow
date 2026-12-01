@@ -696,7 +696,7 @@ function buildManagedInstructions(skillsLabels: string[], newline: string) {
     instructionStartMarker,
     '# ' + workflowTitle,
     '',
-    `When a project uses Evolve Session/Run orchestration (\`ew-orchestrate\`) or the user invokes it, read the relevant package in ${locations} for a project installation and commit those packages so Evolve can bind Runs to a Git revision. Keep ordinary task orchestration (\`ew-orchestrate\`) separate from Skill/harness modification (\`workflow-evolve\`, explicit \`/workflow-evolve\` only).`,
+    `When a project uses Evolve Session/Run orchestration (\`ew-orchestrate\`) or the user invokes it, read the relevant package in ${locations} or the installed user Skills. Runs pin immutable local snapshots when no committed project package exists; no business-repository commit is required. Set \`workflowSkillSource\` to \`local\` in \`.evolve/config.json\` to always use local snapshots (or \`git\` for strict Git binding). Keep ordinary task orchestration (\`ew-orchestrate\`) separate from Skill/harness modification (\`workflow-evolve\`, explicit \`/workflow-evolve\` only).`,
     '',
     'Ensure the `evolve` CLI is available (`evolve --version`); if missing, install it globally with `npm install -g self-evolving-workflow` before running Evolve commands.',
     '',

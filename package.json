@@ -71,10 +71,12 @@
     "test:release-gate-flow": "npm run build && node test/release-gate-flow.mjs",
     "test:ew-layout": "node test/ew-layout.mjs",
     "test:legacy-closeout": "npm run build && node test/maestro-closeout.mjs",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "prepare:local-codegraph": "node scripts/prepare-local-codegraph.mjs",
+    "local": "node scripts/evolve-local.mjs"
   },
   "dependencies": {
-    "@colbymchenry/codegraph": "1.2.0",
+    "@colbymchenry/codegraph": "1.6.4",
     "@node-rs/jieba": "2.0.1",
     "@types/emscripten": "^1.41.6",
     "graphology": "0.26.0",

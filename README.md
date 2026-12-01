@@ -96,6 +96,40 @@ evolve skill workflows show ew-impeccable
   ```
 - **多宿主同步与进化**：`evolve kb config --host all` / `evolve kb sync --host all` 同步 Codex CLI、Claude Code 与 Antigravity 会话记忆，再经 `kb harvest` → `skill draft` → `skill replay` → `skill apply` 完成 Skill 迭代。
 
+## 本地 CodeGraph 构建
+
+默认依赖固定为 CodeGraph 1.6.4。需要使用自有 SDK 时，将 `EVOLVE_CODEGRAPH_PATH`
+设为已构建的 `@colbymchenry/codegraph` 包根目录的绝对路径，再运行 `evolve`。
+也可在项目本机 `.evolve/config.json` 中设置 `codegraphPath`；环境变量优先，
+否则按实际 `--root` 读取项目设置，不依赖宿主传递环境变量。
+通过 `evolve code backend` 可查看实际来源、版本和入口；配置无效会明确报错，
+不会悄悄改用默认版本。一个进程加载 SDK 后不能切换路径，须重启进程。
+
+本 fork 可在忽略的 `ref/codegraph/` 下复现 Apple/Swift/Objective-C 适配：
+
+```sh
+npm ci
+npm run prepare:local-codegraph
+npm run build
+npm run local -- code backend
+npm run local -- --root /path/to/project code search ExampleType
+```
+
+准备脚本固定本 fork 的 CodeGraph 集成提交，包含 Apple 外部类型、生成头识别和 Swift/Objective-C 图解析适配；已有 checkout 必须匹配该提交且没有本地改动。脚本不修改全局安装；本机 SDK、构建产物和
+业务索引不提交到仓库。项目的 Apple 外部父类解析仍需在 `codegraph.json` 中显式选择
+SDK/target，或配置离线 Symbol Graph。使用 SDK 的读取与同步接口仍遵守原来的项目锁。
+
+只使用知识功能时，可运行 `evolve search "关键词" --mode context --from kb --scope project`，
+避免代码索引及用户级知识参与此次查询。旧知识先用 `evolve kb import <source> --root <copy>`
+预览；验证副本时再追加 `--apply`。`--knowhow-only` 不包含 Spec。正式项目的规则和 hooks
+应在副本验收后再切换。空 Learnings 初始化模板不会被当作约束导入；已有 Wiki 条目不会
+因重新导入而自动删除。Context 会结合查询匹配和中英文分类提示（如“测试”对应 `test`）优先展示适用约束；
+分类提示仅调整顺序，不自动过滤规则。预算溢出时仍须读取
+`constraints_omitted` 中的条目；排序不改变规则的适用范围。
+
+记忆抽取需单独配置模型并启用宿主 hooks。显式 `kb add` 或合成 Stop 事件的联调成功，
+不等于 Codex 自动事件已经接入；应在隔离项目验证真实宿主触发后再切换正式配置。
+
 ## 迁移与开发
 
 - **从 Maestro Flow 迁移**：`evolve kb import --knowhow-only` 预览，确认后加 `--apply` 写入 Wiki；支持 `--root <target>` 跨项目导入与 `--repository "<UUID>"` 范围检索。

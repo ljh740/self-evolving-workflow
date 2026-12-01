@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,7 @@ export const cli = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.
 export const memory = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
 
 export function fixture(prefix, extraSkills = []) {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   const sentinel = join(root, 'maestro-invoked');
   const bin = join(root, 'bin');
   const home = join(root, '.fixture-home');

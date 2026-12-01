@@ -10,12 +10,11 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join, posix } from 'node:path';
 import type { CodeGraph as Graph, Edge, IndexProgress, Node } from '@colbymchenry/codegraph';
 import { DatabaseSync, InputError, NotFoundError, requireText, searchLimit } from './common.js';
+import { codeGraphSdk as sdk } from './codegraph-sdk.js';
 
-const require = createRequire(import.meta.url);
 const writes = new Map<string, Promise<unknown>>();
 const PROGRESS_DELAY_MS = 2_000;
 const PROGRESS_INTERVAL_MS = 5_000;
@@ -39,10 +38,6 @@ export function isCodeLockError(error: unknown): boolean {
   if (error instanceof CodeIndexLockedError) return true;
   const message = error instanceof Error ? error.message : String(error);
   return LOCK_ERROR_PATTERN.test(message);
-}
-
-function sdk(): typeof import('@colbymchenry/codegraph') {
-  return require('@colbymchenry/codegraph');
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -203,20 +198,20 @@ export class CodeGraph {
 
   static hasIndex(root: string): boolean {
     const resolved = existsSync(root) ? realpathSync(root) : root;
-    return sdk().isInitialized(resolved);
+    return sdk(resolved).isInitialized(resolved);
   }
 
   static hasReadyIndex(root: string): boolean {
     const resolved = existsSync(root) ? realpathSync(root) : root;
-    if (!sdk().isInitialized(resolved)) return false;
-    const state = readJsonFile<BuildStateRecord>(join(sdk().getCodeGraphDir(resolved), 'evolve-build.json'));
+    if (!sdk(resolved).isInitialized(resolved)) return false;
+    const state = readJsonFile<BuildStateRecord>(join(sdk(resolved).getCodeGraphDir(resolved), 'evolve-build.json'));
     return state?.state !== 'building';
   }
 
   static hasActiveLock(root: string): boolean {
     try {
       const resolved = existsSync(root) ? realpathSync(root) : root;
-      const dir = sdk().getCodeGraphDir(resolved);
+      const dir = sdk(resolved).getCodeGraphDir(resolved);
       if (!existsSync(dir)) return false;
       return Boolean(
         readActiveLockHolder(join(dir, 'evolve-write.lock'))
@@ -229,7 +224,7 @@ export class CodeGraph {
 
   async build() {
     return this.write(() => this.withCrossProcessWriteLock(WRITE_LOCK_WAIT_MS, async () => {
-      const { CodeGraph: SdkGraph, isInitialized } = sdk();
+      const { CodeGraph: SdkGraph, isInitialized } = sdk(this.root);
       let recreated = false;
       let graph: Graph;
       if (isInitialized(this.root)) {
@@ -361,7 +356,7 @@ export class CodeGraph {
   }
 
   private findNodeIdsByPrefix(kind: string, lowerPrefix: string): string[] {
-    const db = new DatabaseSync(sdk().getDatabasePath(this.root), { readOnly: true });
+    const db = new DatabaseSync(sdk(this.root).getDatabasePath(this.root), { readOnly: true });
     try {
       const last = lowerPrefix.charCodeAt(lowerPrefix.length - 1);
       const upper = lowerPrefix.slice(0, -1) + String.fromCharCode(last + 1);
@@ -378,7 +373,7 @@ export class CodeGraph {
   }
 
   private countNodes(): number {
-    const db = new DatabaseSync(sdk().getDatabasePath(this.root), { readOnly: true });
+    const db = new DatabaseSync(sdk(this.root).getDatabasePath(this.root), { readOnly: true });
     try {
       const row = db.prepare('SELECT COUNT(*) AS count FROM nodes').get() as { count?: number } | undefined;
       return Number(row?.count ?? 0);
@@ -388,7 +383,7 @@ export class CodeGraph {
   }
 
   private codeGraphDir(): string {
-    return sdk().getCodeGraphDir(this.root);
+    return sdk(this.root).getCodeGraphDir(this.root);
   }
 
   private writeBuildState(record: BuildStateRecord) {
@@ -509,10 +504,10 @@ export class CodeGraph {
 
   private async read<T>(run: (graph: Graph) => T | Promise<T>): Promise<T> {
     if (!this.autoRefresh) return this.withReadOnlyGraph(run);
-    if (sdk().isInitialized(this.root) && this.canSkipCleanSync()) {
+    if (sdk(this.root).isInitialized(this.root) && this.canSkipCleanSync()) {
       let graph: Graph;
       try {
-        graph = sdk().CodeGraph.openSync(this.root);
+        graph = sdk(this.root).CodeGraph.openSync(this.root);
       } catch (error) {
         throw toCodeIndexLockedError(error, this.codeGraphDir()) ?? error;
       }
@@ -528,7 +523,7 @@ export class CodeGraph {
   }
 
   private async withReadOnlyGraph<T>(run: (graph: Graph) => T | Promise<T>): Promise<T> {
-    const { CodeGraph: SdkGraph, isInitialized } = sdk();
+    const { CodeGraph: SdkGraph, isInitialized } = sdk(this.root);
     if (!isInitialized(this.root)) {
       throw new NotFoundError('Code index missing. Run code build first.');
     }
@@ -548,7 +543,7 @@ export class CodeGraph {
   }
 
   private async openOrInitWritable(): Promise<{ graph: Graph; created: boolean }> {
-    const { CodeGraph: SdkGraph, isInitialized } = sdk();
+    const { CodeGraph: SdkGraph, isInitialized } = sdk(this.root);
     if (!isInitialized(this.root)) {
       mkdirSync(this.codeGraphDir(), { recursive: true });
       return { graph: SdkGraph.initSync(this.root), created: true };
@@ -558,7 +553,7 @@ export class CodeGraph {
 
   private async recreateOrKeep(existing: Graph): Promise<Graph> {
     existing.close();
-    const { CodeGraph: SdkGraph } = sdk();
+    const { CodeGraph: SdkGraph } = sdk(this.root);
     try {
       return await SdkGraph.recreate(this.root);
     } catch (error) {
@@ -574,10 +569,10 @@ export class CodeGraph {
   ): Promise<T> {
     const dir = this.codeGraphDir();
     const fallbackReadOnly = async (reason: CodeIndexLockedError): Promise<T> => {
-      if (!options.allowReadFallback || !sdk().isInitialized(this.root)) throw reason;
+      if (!options.allowReadFallback || !sdk(this.root).isInitialized(this.root)) throw reason;
       let graph: Graph;
       try {
-        graph = sdk().CodeGraph.openSync(this.root);
+        graph = sdk(this.root).CodeGraph.openSync(this.root);
       } catch (error) {
         throw toCodeIndexLockedError(error, dir) ?? error;
       }
