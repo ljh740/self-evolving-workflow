@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { cli, fixture } from './evolve-workflow-support.mjs';
+import { bindWorkflowSkill, readWorkflowMarkdown } from '../dist/workflow-skills.js';
 
 function localFixture() {
   const base = mkdtempSync(join(tmpdir(), 'evolve-local-skills-'));
@@ -17,6 +18,7 @@ function localFixture() {
   const packageRoot = join(home, '.claude/skills/ew-orchestrate/steps/ew-analyze');
   put(join(packageRoot, 'SKILL.md'), `---
 name: ew-analyze
+description: Local workflow fixture
 required_links: [references/workflow.md]
 contract:
   produces: []
@@ -74,7 +76,7 @@ test('auto keeps Git binding; explicit local mode uses uncommitted bytes without
     f.write('.git/info/exclude', '.codegraph/\n');
     const head = f.git('rev-parse', 'HEAD');
     assert.equal(f.evolve('skill', 'validate', 'ew-analyze').commit, head);
-    const source = 'skills/ew-orchestrate/steps/ew-analyze/references/workflow.md';
+    const source = f.evolve('skill', 'validate', 'ew-analyze').package_path + '/references/workflow.md';
     f.write(source, '# Uncommitted local workflow\n');
     f.write('.evolve/config.json', JSON.stringify({ workflowSkillSource: 'local' }));
     const before = f.git('status', '--porcelain=v1');
@@ -98,6 +100,34 @@ test('bundled skills are available without installation and strict Git remains o
     assert.ok(binding.required_links.includes('references/prepare.md'));
     f.put(join(f.root, '.evolve/config.json'), JSON.stringify({ workflowSkillSource: 'git' }));
     assert.throws(() => f.call('skill', 'validate', 'ew-init'), /Git could not read/);
+  } finally { f.cleanup(); }
+});
+
+test('local validation and discovery keep upstream contract checks without requiring Git', () => {
+  const f = localFixture();
+  try {
+    const workflows = f.call('skill', 'workflows');
+    assert.ok(JSON.stringify(workflows).includes('ew-analyze'));
+    f.put(join(f.packageRoot, 'agents/openai.yaml'), 'policy:\n  allow_implicit_invocation: false\n');
+    assert.throws(() => f.call('skill', 'validate', 'ew-analyze'), /Invocation parity mismatch/);
+    f.put(join(f.packageRoot, 'agents/openai.yaml'), 'policy:\n  allow_implicit_invocation: true\n');
+    const validated = f.call('skill', 'validate', 'ew-analyze', '--working-tree');
+    assert.match(validated.commit, /^snapshot:/);
+    assert.equal(validated.validated, true);
+    assert.equal(existsSync(join(f.root, '.git')), false);
+  } finally { f.cleanup(); }
+});
+
+test('snapshot Markdown cache cannot hide tampering in a long-lived process', () => {
+  const f = localFixture();
+  try {
+    f.put(join(f.root, '.evolve/config.json'), JSON.stringify({ workflowSkillSource: 'local' }));
+    f.put(join(f.root, 'skills/ew-orchestrate/steps/ew-analyze/SKILL.md'), readFileSync(join(f.packageRoot, 'SKILL.md')));
+    f.put(join(f.root, 'skills/ew-orchestrate/steps/ew-analyze/references/workflow.md'), '# Pinned\n');
+    const skill = bindWorkflowSkill(f.root, 'ew-analyze');
+    assert.equal(readWorkflowMarkdown(f.root, skill, 'references/workflow.md').markdown, '# Pinned\n');
+    f.put(join(f.root, skill.package_path, 'references/workflow.md'), '# Tampered\n');
+    assert.throws(() => readWorkflowMarkdown(f.root, skill, 'references/workflow.md'), /integrity mismatch/);
   } finally { f.cleanup(); }
 });
 

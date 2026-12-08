@@ -15,7 +15,7 @@ Back-half: `S_GENERALIZE → S_DISCOVER → S_RECORD → END` (see [shared phase
 ## Boundary
 
 **In scope:** Multi-iteration bug-hunt and generalization campaigns — tight red-loop repro → minimal repro → falsifiable root cause → seam regression test + fix → confirm → generalize → discover adjacent defects.
-**Out of scope:** Single-concern small edit (`<=2` files, no chain) → `ew-orchestrate` (`ew-companion`) | Bounded single-pass diagnosis inside an Evolve chain (`<=2–3` modules, producing `diagnosis.json` + `fix-directions.json` for `ew-plan --gaps` → `ew-execute`) → `ew-orchestrate` (`ew-debug`) | Architecture deepening / missing seam → `--mode arch` | Features → `--mode planex` | Quality review → `--mode review` | UI → `--mode ui`
+**Out of scope:** Single-concern deliverable fix needing no multi-iteration diagnosis or chain → `ew-orchestrate` (`ew-companion`) | Bounded single-pass diagnosis inside an Evolve chain (`<=2–3` modules, producing `diagnosis.json` + `fix-directions.json` for `ew-plan --gaps` → `ew-execute`) → `ew-orchestrate` (`ew-debug`) | Architecture deepening / missing seam → `--mode arch` | Features → `--mode planex` | Quality review → `--mode review` | UI → `--mode ui`
 
 ---
 
@@ -173,14 +173,14 @@ Confirmed root cause + applied fix.
 
 ## Knowledge Persistence (§9)
 
-Include verified reusable findings in the Run summary and harvest the completed Session through `evolve skill workflows show ew-knowledge` (`evolve kb harvest session` → `evolve kb propose`).
+Include verified reusable findings in the Run summary and evidence; follow the shared A_RECORD and post-Session candidate governance in `odyssey-base.md`. Do not initiate harvest at Run seal.
 
 | Category | Content | Follow-up |
 |----------|---------|-----------|
-| Recurring root cause pattern | Type + triggers + fix + detection | `evolve kb harvest session` → `evolve kb propose` (`category: debug`) |
-| Non-obvious workaround | Problem + steps + why obvious fix fails | `evolve kb harvest session` → `evolve kb propose` (`category: debug`) |
-| Architecture boundary violation | Violation + correct boundary + verification | `evolve kb harvest session` → `evolve kb propose` (`category: arch`) |
-| Reusable generalization pattern | Signature + risk + fix template + scope | `evolve kb harvest session` → `evolve kb propose` (`category: coding`) |
+| Recurring root cause pattern | Type + triggers + fix + detection | Post-Session candidate review (`category: debug`) |
+| Non-obvious workaround | Problem + steps + why obvious fix fails | Post-Session candidate review (`category: debug`) |
+| Architecture boundary violation | Violation + correct boundary + verification | Post-Session candidate review (`category: arch`) |
+| Reusable generalization pattern | Signature + risk + fix template + scope | Post-Session candidate review (`category: coding`) |
 
 ---
 

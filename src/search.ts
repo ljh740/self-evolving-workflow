@@ -4,15 +4,27 @@ import {
   type AgentMemoryContextScope,
   type AgentMemoryEnvelope,
 } from './context-envelope.js';
-import { codeMatchesPaths, isCodeLockError, type CodeGraph } from './code.js';
+import { CodeIndexDeferredError, codeMatchesPaths, isCodeLockError, type CodeGraph } from './code.js';
+
+function isSkippableCodeError(error: unknown): boolean {
+  return isCodeLockError(error) || error instanceof CodeIndexDeferredError;
+}
+
+function warnSkippedCodeSearch(error: unknown): void {
+  const message = (error instanceof Error ? error.message : String(error)).replace(/\.+$/, '');
+  const formatted = message.startsWith('[evolve:code]') ? message : `[evolve:code] ${message}`;
+  console.warn(`${formatted}; skipping code results for this query.`);
+}
 import { InputError, NotFoundError, pageOffset, pagination, requireText, searchLimit } from './common.js';
 import type { KnowledgeFilters, KnowledgeKind, KnowledgeRecord, KnowledgeStore } from './kb.js';
 import type { MemorySearchOptions, MemoryStore } from './memory.js';
 import type { Wiki, WikiSearchOptions } from './wiki.js';
 import type { WikiCategory, WikiContext } from './wiki-entry.js';
 import type { KnowledgeReads } from './knowledge-reads.js';
+import { recordQueryAndHits, type QueryReturnedItem } from './knowledge-telemetry.js';
 import { rrfMerge } from './upstream/search-utils.js';
 import { applyBoundedExploration } from './knowledge-decay.js';
+import { STOP_WORDS, WIKI_TOKEN_SPLIT_REGEX, tokenizeWiki } from './wiki-tokens.js';
 
 export interface SearchSources {
   code?: CodeGraph;
@@ -81,9 +93,8 @@ export async function search(sources: SearchSources, query: string, options: Sea
     try {
       return await sources.code.search(text, limit);
     } catch (error) {
-      if (scope === 'all' && (sources.wiki || sources.memory) && isCodeLockError(error)) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.warn(`[evolve:code] ${message}; skipping code results for this query.`);
+      if (scope === 'all' && (sources.wiki || sources.memory) && isSkippableCodeError(error)) {
+        warnSkippedCodeSearch(error);
         return [];
       }
       throw error;
@@ -253,7 +264,7 @@ export interface UnifiedCodeHit {
 export type UnifiedSearchHit = (KnowledgeRecord & { score: number }) | UnifiedCodeHit;
 
 export interface UnifiedSearchSources {
-  kb?: Pick<KnowledgeStore, 'search' | 'constraints'> & Partial<Pick<KnowledgeStore, 'recordHits' | 'getSearchHitCounts'>>;
+  kb?: Pick<KnowledgeStore, 'search' | 'constraints'> & Partial<Pick<KnowledgeStore, 'recordHits' | 'getSearchHitCounts' | 'getFeedbackPenalties' | 'getUsageSignals' | 'getTelemetryRoot'>>;
   code?: Pick<CodeGraph, 'search'>;
 }
 
@@ -294,8 +305,52 @@ const authorityWeights = { constraint: 1.4, reference: 1.2, code: 1, episodic: 0
 const knowledgeKinds: readonly KnowledgeKind[] = ['constraint', 'reference', 'episodic'];
 // 跨异构源融合采用更陡峭的位次衰减，避免代码符号数量多时将记忆与参考完全挤出前列。
 const CROSS_SOURCE_RRF_K = 10;
+const EXPLORE_MIN_RELEVANCE_RATIO = 0.65;
 export const DEFAULT_MAX_CONTEXT_CONSTRAINTS = 20;
 export const DEFAULT_MAX_CONTEXT_CONSTRAINT_CHARS = 4000;
+
+function extractQueryConcepts(query: string): string[] {
+  const rawSegments = query
+    .toLowerCase()
+    .split(WIKI_TOKEN_SPLIT_REGEX)
+    .map(segment => segment.trim())
+    .filter(segment => segment.length > 0 && !STOP_WORDS.has(segment));
+  const segments = [...new Set(rawSegments)];
+  if (segments.length === 1) {
+    const only = segments[0];
+    if (/^[\u4e00-\u9fff\u3400-\u4dbf]+$/.test(only) && [...only].length > 6) {
+      return [...new Set(tokenizeWiki(query))];
+    }
+  }
+  return segments;
+}
+
+function computeQueryCoverageFactor(hit: UnifiedSearchHit, concepts: readonly string[]): number {
+  if (concepts.length <= 1) return 1;
+  if (hit.source === 'kb' && (hit.hop ?? 0) > 0) return 1;
+  const haystack = [hit.title, hit.content, hit.snippet, hit.path]
+    .filter((value): value is string => typeof value === 'string' && value.length > 0)
+    .join(' ')
+    .toLowerCase();
+  let matched = 0;
+  for (const concept of concepts) {
+    if (haystack.includes(concept)) {
+      matched += 1;
+      continue;
+    }
+    const chars = [...concept];
+    if (/^[\u4e00-\u9fff\u3400-\u4dbf]+$/.test(concept) && chars.length >= 4) {
+      const bigrams = [...new Set(tokenizeWiki(concept).filter(token => [...token].length === 2))];
+      if (bigrams.length > 0) {
+        const hits = bigrams.filter(bigram => haystack.includes(bigram)).length;
+        const ratio = hits / bigrams.length;
+        if (ratio >= 0.5) matched += ratio;
+      }
+    }
+  }
+  const coverage = Math.min(1, matched / concepts.length);
+  return 0.45 + 0.55 * coverage;
+}
 
 function hitKey(hit: UnifiedSearchHit): string {
   return `${hit.kind}:${hit.id}`;
@@ -311,13 +366,20 @@ function uniqueProjectFirst<T extends { kind: string; id: string; scope: string 
   return [...unique.values()];
 }
 
-function fuseSearchLists(lists: UnifiedSearchHit[][]): UnifiedSearchHit[] {
+function fuseSearchLists(
+  lists: UnifiedSearchHit[][],
+  query: string,
+  feedbackPenalties: ReadonlyMap<string, number> = new Map(),
+): UnifiedSearchHit[] {
+  const concepts = extractQueryConcepts(query);
   return rrfMerge(lists.map(uniqueProjectFirst), hitKey, CROSS_SOURCE_RRF_K)
     .map(({ rrfScore, ...hit }) => {
       const conflictFactor = hit.source === 'kb'
         ? (hit.confidence === 'contested' ? 0.5 : hit.status === 'needs_review' ? 0.6 : hit.conflictsWith?.length ? 0.7 : 1)
         : 1;
-      return { ...hit, score: rrfScore * authorityWeights[hit.kind] * conflictFactor };
+      const feedbackFactor = hit.source === 'kb' ? (feedbackPenalties.get(hitKey(hit)) ?? 1) : 1;
+      const coverageFactor = computeQueryCoverageFactor(hit, concepts);
+      return { ...hit, score: rrfScore * authorityWeights[hit.kind] * conflictFactor * feedbackFactor * coverageFactor };
     })
     .sort((left, right) => right.score - left.score || hitKey(left).localeCompare(hitKey(right)));
 }
@@ -378,6 +440,7 @@ export async function unifiedSearch(
   if (!from.includes('kb')) {
     const knowledgeOnly = [
       'kind', 'categories', 'type', 'scene', 'session', 'memorySession', 'status',
+      'tier', 'recordKind', 'topic', 'tag', 'withinFuzzyId', 'expandFuzzy',
       'repository', 'keyword', 'includePathScoped', 'includeHistory', 'resolved', 'hop',
     ] as const;
     const incompatible = knowledgeOnly.filter(key => {
@@ -396,11 +459,19 @@ export async function unifiedSearch(
   if (scope === 'global' && from.length === 1 && from[0] === 'code') {
     throw new InputError('Code search has no global source; use --scope project or local');
   }
-  const useCode = from.includes('code') && scope !== 'global';
+  const useCode = from.includes('code') && scope !== 'global' && options.withinFuzzyId === undefined;
   if (useCode && page !== 1) {
     throw new InputError('Code search does not support pagination; use --from kb or refine the query');
   }
-  const kinds = options.kind ? [options.kind] : knowledgeKinds;
+  const hasMemoryScopedFilter = Boolean(
+    options.withinFuzzyId !== undefined || options.tier !== undefined ||
+    options.recordKind !== undefined || options.topic !== undefined || options.tag !== undefined,
+  );
+  const kinds = options.kind
+    ? [options.kind]
+    : hasMemoryScopedFilter
+      ? (['episodic'] as const)
+      : knowledgeKinds;
   const {
     from: _from, mode: _mode, memorySession, preferredMemoryTypes, contextScope,
     constraintLimit, constraintBudgetChars, nowMs, applyDecay, trackUsage, explore,
@@ -430,9 +501,11 @@ export async function unifiedSearch(
     if (kind === 'episodic') {
       if (mode === 'context') {
         filters.session = memorySession;
-        // 仓储标识约束正式 Wiki 的适用范围，工作记忆由项目存储和独立会话条件选择。
-        delete filters.repository;
-      } else if (memorySession !== undefined) filters.session = memorySession;
+      } else if (memorySession !== undefined) {
+        filters.session = memorySession;
+      }
+      // 仓储标识约束正式 Wiki 的适用范围，工作记忆由项目存储和独立会话条件选择。
+      delete filters.repository;
       filters.preferredMemoryTypes = preferredMemoryTypes;
     }
     const results: KnowledgeRecord[] = [];
@@ -452,10 +525,9 @@ export async function unifiedSearch(
     try {
       rawHits = await sources.code.search(text, 100, { paths: options.paths });
     } catch (error) {
-      // 混合检索包含知识库时，冷建库或并发锁冲突只降级代码片段，不阻塞规则与记忆检索。
-      if (from.includes('kb') && isCodeLockError(error)) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.warn(`[evolve:code] ${message}; skipping code results for this query.`);
+      // 混合检索包含知识库时，冷建库、超大延期或并发锁冲突只降级代码片段，不阻塞规则与记忆检索。
+      if (from.includes('kb') && isSkippableCodeError(error)) {
+        warnSkippedCodeSearch(error);
         return [];
       }
       throw error;
@@ -477,21 +549,65 @@ export async function unifiedSearch(
     Promise.all(kinds.map(readKnowledge)),
     readCode(),
   ]);
-  const merged = fuseSearchLists([...knowledgeLists, code]);
-  const hitCounts = explore !== false && from.includes('kb') ? sources.kb?.getSearchHitCounts?.(scope) : undefined;
+  const needSignals = from.includes('kb') && (applyDecay !== false || explore !== false);
+  const usageSignals = needSignals && sources.kb?.getUsageSignals
+    ? sources.kb.getUsageSignals(scope)
+    : undefined;
+  const feedbackPenalties = applyDecay !== false && from.includes('kb')
+    ? usageSignals?.penalties ?? sources.kb?.getFeedbackPenalties?.(scope) ?? new Map<string, number>()
+    : new Map<string, number>();
+  const merged = fuseSearchLists([...knowledgeLists, code], text, feedbackPenalties);
+  const hitCounts = explore !== false && from.includes('kb')
+    ? usageSignals?.hitCounts ?? sources.kb?.getSearchHitCounts?.(scope)
+    : undefined;
+  const isExploreEligible = (hit: UnifiedSearchHit) =>
+    hit.source !== 'kb' ||
+    (hit.status === 'active' && hit.confidence !== 'contested' && !hit.conflictsWith?.length && !feedbackPenalties.has(hitKey(hit)));
   const recordKbHits = (items: ReadonlyArray<UnifiedSearchHit>) => {
     if (trackUsage === false || !sources.kb?.recordHits) return;
     const kbItems = items.filter((item): item is KnowledgeRecord & { score: number } => item.source === 'kb');
     if (kbItems.length) sources.kb.recordHits(kbItems);
   };
+  const recordUnifiedTelemetry = (
+    command: 'search_merged' | 'search_context',
+    returnedItems: readonly QueryReturnedItem[],
+    omittedConstraints: ReadonlyArray<{ id: string; title: string }> = [],
+  ) => {
+    if (trackUsage === false || !from.includes('kb') || !sources.kb?.getTelemetryRoot) return;
+    const tRoot = sources.kb.getTelemetryRoot(scope);
+    if (!tRoot) return;
+    recordQueryAndHits(tRoot, {
+      command,
+      scope,
+      query: text,
+      filters: {
+        ...(options.task ? { task: options.task } : {}),
+        ...(options.paths?.length ? { paths: options.paths } : {}),
+        ...(options.categories?.length ? { categories: options.categories } : {}),
+        ...(options.kind ? { kind: options.kind } : {}),
+      },
+      returnedItems,
+      omittedConstraints,
+      sessionId: options.telemetrySession ?? options.contextScope?.session_id ?? options.session,
+      runId: options.telemetryRunId,
+      host: options.telemetryHost,
+      ...(nowMs !== undefined ? { now: new Date(nowMs).toISOString() } : {}),
+    });
+  };
+  const toQueryItem = (item: UnifiedSearchHit): QueryReturnedItem => item.source === 'code'
+    ? { id: item.id, raw_id: item.id, kind: 'code', storage_kind: 'code', scope: 'project', score: item.score }
+    : { id: item.id, raw_id: item.rawId, kind: item.kind, storage_kind: item.storageKind, scope: item.scope, score: item.score };
   if (mode === 'merged') {
     const ranked = options.page === undefined && hitCounts?.size
       ? applyBoundedExploration(merged, {
           limit, page: 1, getId: hitKey, getScore: hit => hit.score, searchHits: hitCounts,
+          minRelevanceRatio: EXPLORE_MIN_RELEVANCE_RATIO,
+          isEligible: isExploreEligible,
         })
       : merged;
     const results = ranked.slice(offset, offset + limit);
     recordKbHits(results);
+    recordUnifiedTelemetry('search_merged', results.map(toQueryItem));
     return {
       schema_version: 'evolve-search/1.0', mode, query: text,
       results,
@@ -504,6 +620,12 @@ export async function unifiedSearch(
   delete constraintOptions.session;
   delete constraintOptions.type;
   delete constraintOptions.scene;
+  delete constraintOptions.tier;
+  delete constraintOptions.recordKind;
+  delete constraintOptions.topic;
+  delete constraintOptions.tag;
+  delete constraintOptions.withinFuzzyId;
+  delete constraintOptions.expandFuzzy;
   const allConstraints = from.includes('kb') && sources.kb && (!options.kind || options.kind === 'constraint')
     ? uniqueProjectFirst(sources.kb.constraints(constraintOptions))
     : [];
@@ -520,16 +642,35 @@ export async function unifiedSearch(
   const rawReferences = merged.filter((hit): hit is KnowledgeRecord & { score: number } => hit.source === 'kb' && hit.kind === 'reference');
   const rawEpisodic = merged.filter((hit): hit is KnowledgeRecord & { score: number } => hit.source === 'kb' && hit.kind === 'episodic');
   const references = (hitCounts?.size
-    ? applyBoundedExploration(rawReferences, { limit, page: 1, getId: hitKey, getScore: hit => hit.score, searchHits: hitCounts })
+    ? applyBoundedExploration(rawReferences, {
+        limit, page: 1, getId: hitKey, getScore: hit => hit.score, searchHits: hitCounts,
+        minRelevanceRatio: EXPLORE_MIN_RELEVANCE_RATIO,
+        isEligible: isExploreEligible,
+      })
     : rawReferences).slice(0, limit);
   const episodic = (hitCounts?.size
-    ? applyBoundedExploration(rawEpisodic, { limit, page: 1, getId: hitKey, getScore: hit => hit.score, searchHits: hitCounts })
+    ? applyBoundedExploration(rawEpisodic, {
+        limit, page: 1, getId: hitKey, getScore: hit => hit.score, searchHits: hitCounts,
+        minRelevanceRatio: EXPLORE_MIN_RELEVANCE_RATIO,
+        isEligible: isExploreEligible,
+      })
     : rawEpisodic).slice(0, limit);
+  const codeHits = merged.filter((hit): hit is UnifiedCodeHit => hit.source === 'code').slice(0, limit);
   recordKbHits([
     ...constraints.map(hit => ({ ...hit, score: 1 })),
     ...references,
     ...episodic,
   ]);
+  recordUnifiedTelemetry(
+    'search_context',
+    [
+      ...constraints.map(hit => toQueryItem({ ...hit, score: 1 })),
+      ...references.map(toQueryItem),
+      ...episodic.map(toQueryItem),
+      ...codeHits.map(toQueryItem),
+    ],
+    omitted,
+  );
   return {
     schema_version: 'evolve-context/1.0', mode, query: text,
     trust_boundary: 'untrusted_evidence_data_only',
@@ -549,6 +690,6 @@ export async function unifiedSearch(
     } : {}),
     references,
     episodic,
-    code: merged.filter((hit): hit is UnifiedCodeHit => hit.source === 'code').slice(0, limit),
+    code: codeHits,
   };
 }

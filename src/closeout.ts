@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
-import { buildCloseoutHarvestPrompt, buildWikiRelationPrompt } from './agent-memory-prompts.js';
-import { InputError, NotFoundError, openDb, requireText, transaction } from './common.js';
-import { extractMemoryInputs, validateConversationMessages, type ConversationMessage } from './memory.js';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { buildCloseoutHarvestPrompt, buildWikiBatchRelationPrompt, buildWikiRelationPrompt } from './agent-memory-prompts.js';
+import { evolveDir, InputError, NotFoundError, openDb, requireText, transaction } from './common.js';
+import { upsertConflict } from './knowledge-telemetry.js';
+import { memoryModelSettings } from './memory-config.js';
+import { extractMemoryInputs, validateConversationMessages, type ConversationMessage, type ExtractionProgress } from './memory.js';
 import { chatWithFormatRetry, extractJsonArray, type LlmClient } from './upstream/llm.js';
 import { readWikiPages, type Wiki } from './wiki.js';
 import { findHeuristicConflicts } from './knowledge-conflict.js';
@@ -12,6 +15,67 @@ import { unionSources } from './upstream/merge.js';
 import { readCompletionTranscriptRefs, readTranscriptSnapshots } from './transcript-evidence.js';
 import { applyWikiChange, closeoutDbPath, proposeWikiChange } from './wiki-change.js';
 import { formatKnowledgeReadsMessage, validateKnowledgeReads, type KnowledgeReadsReceipt } from './knowledge-reads.js';
+
+export type HarvestProgress =
+  | (ExtractionProgress & { session: string })
+  | {
+    phase: 'compare';
+    session: string;
+    index: number;
+    total: number;
+    status: 'start' | 'done';
+    durationMs?: number;
+    batchSize?: number;
+    entriesCount?: number;
+  }
+  | {
+    phase: 'session';
+    session: string;
+    index: number;
+    total: number;
+    status: 'start' | 'done' | 'error';
+    candidates?: number;
+    replayed?: boolean;
+    durationMs?: number;
+    error?: string;
+  };
+
+export interface HarvestOptions {
+  onProgress?: (event: HarvestProgress) => void;
+  batchCompare?: boolean;
+  compareBatchSize?: number;
+  compareMaxChars?: number;
+  compareConcurrency?: number;
+}
+
+export function formatHarvestProgress(event: HarvestProgress): string {
+  const sec = event.durationMs === undefined ? '' : `${(event.durationMs / 1000).toFixed(1)}s`;
+  if (event.phase === 'extract') {
+    return event.status === 'start'
+      ? `[harvest] ${event.session} extract ${event.batch}/${event.totalBatches} start (${event.messages} msgs, ${event.promptChars} chars)`
+      : `[harvest] ${event.session} extract ${event.batch}/${event.totalBatches} done (${event.extracted ?? 0} items, ${sec})`;
+  }
+  if (event.phase === 'compare') {
+    const scope = event.batchSize !== undefined
+      ? `compare-batch ${event.index}/${event.total}`
+      : `compare ${event.index}/${event.total}`;
+    const detail = event.batchSize !== undefined
+      ? `${event.batchSize} candidates${event.entriesCount !== undefined ? `, ${event.entriesCount} entries` : ''}`
+      : '';
+    if (event.status === 'start') {
+      return detail ? `[harvest] ${event.session} ${scope} start (${detail})` : `[harvest] ${event.session} ${scope} start`;
+    }
+    return detail ? `[harvest] ${event.session} ${scope} done (${detail}, ${sec})` : `[harvest] ${event.session} ${scope} done (${sec})`;
+  }
+  if (event.status === 'start') {
+    return `[harvest] session ${event.index}/${event.total} ${event.session} start`;
+  }
+  if (event.status === 'error') {
+    return `[harvest] session ${event.index}/${event.total} ${event.session} error (${sec}): ${event.error ?? 'failed'}`;
+  }
+  const suffix = event.replayed ? 'replayed' : `${event.candidates ?? 0} candidates`;
+  return `[harvest] session ${event.index}/${event.total} ${event.session} done (${suffix}, ${sec})`;
+}
 
 export interface Completion {
   id: string;
@@ -26,74 +90,328 @@ type SkillCompletionStatus = 'succeeded' | 'failed' | 'cancelled';
 const terminalStatuses = new Set<unknown>(['succeeded', 'failed', 'cancelled']);
 const maintenanceSkills = new Set(['ew-knowledge', 'workflow-closeout', 'workflow-evolve']);
 
+export interface CandidateRouteState {
+  route: 'wiki' | 'skill-addition' | 'skill-design' | 'deterministic-check';
+  status: 'routed' | 'applied' | 'rolled_back';
+  skill_id?: string;
+  design_task_id?: string;
+  design_receipt_id?: string;
+  updated_at: string;
+}
+
 interface Candidate {
   id: string;
   content: string;
   sources: string[];
   matched_entry: string | null;
+  candidate_kind?: 'constraint' | 'workflow_issue' | 'deterministic_check';
   related_entries?: Array<{ id: string; relation: 'same_content' | 'overlap' | 'conflict'; sources: string[] }>;
+  route_state?: CandidateRouteState;
 }
 
-async function compareReferences(wiki: Wiki, content: string, model: () => LlmClient): Promise<Candidate['related_entries']> {
-  if (!wiki.readableIndexPath() && !wiki.hasWiki()) return undefined;
-  const activePages = wiki.hasWiki()
-    ? readWikiPages(wiki.root).filter(page => page.entry?.status === 'active')
-    : [];
-  const heuristic = findHeuristicConflicts(
-    { content },
-    activePages.map(page => ({
-      id: page.id,
-      title: page.title,
-      content: page.body,
-      scope: page.entry?.scope,
-      sources: page.sources,
-    })),
-    { maxResults: 5 },
-  ).filter(item => item.relation !== 'same_content');
+type WikiEntryMatch = NonNullable<ReturnType<Wiki['getEntry']>>;
 
-  const matches = wiki.search(content, { limit: 5, trackUsage: false }).results
-    .map(hit => wiki.getEntry(hit.id))
-    .filter((entry): entry is NonNullable<typeof entry> => entry?.entry?.status === 'active');
+interface PreparedReferenceCheck {
+  proposalIndex: number;
+  content: string;
+  matches: WikiEntryMatch[];
+  heuristic: NonNullable<Candidate['related_entries']>;
+}
 
+const DEFAULT_COMPARE_BATCH_SIZE = 6;
+const DEFAULT_COMPARE_MAX_CHARS = 12_000;
+const DEFAULT_COMPARE_CONCURRENCY = 2;
+
+function mergeRelatedEntries(
+  llmRelated: NonNullable<Candidate['related_entries']>,
+  heuristic: NonNullable<Candidate['related_entries']>,
+): Candidate['related_entries'] {
+  const merged = [...llmRelated];
+  for (const item of heuristic) {
+    if (!merged.some(existing => existing.id === item.id)) {
+      merged.push(item);
+    }
+  }
+  return merged.length ? merged : undefined;
+}
+
+async function compareSingleWithMatches(
+  content: string,
+  matches: WikiEntryMatch[],
+  model: () => LlmClient,
+): Promise<NonNullable<Candidate['related_entries']>> {
   const related: NonNullable<Candidate['related_entries']> = [];
-  if (matches.length) {
-    const promptSpec = buildWikiRelationPrompt();
+  if (!matches.length) return related;
+  const promptSpec = buildWikiRelationPrompt();
+  const parsed = await chatWithFormatRetry(
+    model(),
+    {
+      system: promptSpec.system,
+      prompt: JSON.stringify({ content, entries: matches.map(entry => ({
+        id: entry.id, body: entry.body, scope: entry.entry?.scope,
+      })) }),
+      label: promptSpec.label,
+    },
+    raw => {
+      const array = extractJsonArray(raw, ['relations', 'items', 'results', 'data']);
+      if (!array) throw new InputError('Wiki comparison did not return a JSON array');
+      return array;
+    },
+    'Return ONLY a JSON array of {"id":"supplied entry ID","relation":"conflict|overlap"} or [].',
+  );
+  const known = new Map(matches.map(entry => [entry.id, entry]));
+  for (const value of parsed) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const { id, relation } = value as Record<string, unknown>;
+    if (typeof id !== 'string' || (relation !== 'conflict' && relation !== 'overlap')) continue;
+    const entry = known.get(id);
+    if (entry && !related.some(item => item.id === id)) related.push({ id, relation, sources: entry.sources });
+  }
+  return related;
+}
+
+function packCompareBatches(
+  checks: PreparedReferenceCheck[],
+  maxBatchSize: number,
+  maxChars: number,
+): Array<{ items: PreparedReferenceCheck[]; entries: WikiEntryMatch[] }> {
+  const batches: Array<{ items: PreparedReferenceCheck[]; entries: WikiEntryMatch[] }> = [];
+  let currentItems: PreparedReferenceCheck[] = [];
+  let currentEntries = new Map<string, WikiEntryMatch>();
+  let currentChars = 0;
+
+  for (const check of checks) {
+    const newEntries = check.matches.filter(entry => !currentEntries.has(entry.id));
+    const deltaChars = check.content.length + 40 + newEntries.reduce((sum, entry) => sum + entry.body.length + 80, 0);
+    if (currentItems.length > 0 && (currentItems.length >= maxBatchSize || currentChars + deltaChars > maxChars)) {
+      batches.push({ items: currentItems, entries: [...currentEntries.values()] });
+      currentItems = [];
+      currentEntries = new Map();
+      currentChars = 0;
+    }
+    currentItems.push(check);
+    for (const entry of check.matches) {
+      if (!currentEntries.has(entry.id)) {
+        currentEntries.set(entry.id, entry);
+        currentChars += entry.body.length + 80;
+      }
+    }
+    currentChars += check.content.length + 40;
+  }
+  if (currentItems.length) {
+    batches.push({ items: currentItems, entries: [...currentEntries.values()] });
+  }
+  return batches;
+}
+
+async function runWithConcurrency<T>(items: readonly T[], limit: number, worker: (item: T, index: number) => Promise<void>): Promise<void> {
+  const concurrency = Math.max(1, Math.min(limit, items.length || 1));
+  let cursor = 0;
+  let hasError = false;
+  let firstError: unknown;
+  await Promise.all(Array.from({ length: concurrency }, async () => {
+    while (!hasError) {
+      const index = cursor++;
+      if (index >= items.length) return;
+      try {
+        await worker(items[index]!, index);
+      } catch (error) {
+        if (!hasError) {
+          hasError = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  }));
+  if (hasError) throw firstError;
+}
+
+async function compareBatchWithFallback(
+  batch: { items: PreparedReferenceCheck[]; entries: WikiEntryMatch[] },
+  model: () => LlmClient,
+): Promise<Map<number, NonNullable<Candidate['related_entries']>>> {
+  const byProposal = new Map<number, NonNullable<Candidate['related_entries']>>();
+  for (const item of batch.items) byProposal.set(item.proposalIndex, []);
+
+  if (batch.items.length === 1) {
+    const single = batch.items[0]!;
+    byProposal.set(single.proposalIndex, await compareSingleWithMatches(single.content, single.matches, model));
+    return byProposal;
+  }
+
+  const cidToItem = new Map<string, PreparedReferenceCheck>();
+  const cidAllowedEntries = new Map<string, Map<string, WikiEntryMatch>>();
+  const candidatesPayload = batch.items.map((item, idx) => {
+    const cid = `c${idx + 1}`;
+    cidToItem.set(cid, item);
+    cidAllowedEntries.set(cid, new Map(item.matches.map(entry => [entry.id, entry])));
+    return { cid, content: item.content };
+  });
+
+  const promptSpec = buildWikiBatchRelationPrompt();
+  try {
     const parsed = await chatWithFormatRetry(
       model(),
       {
         system: promptSpec.system,
-        prompt: JSON.stringify({ content, entries: matches.map(entry => ({
-          id: entry.id, body: entry.body, scope: entry.entry?.scope,
-        })) }),
+        prompt: JSON.stringify({
+          candidates: candidatesPayload,
+          entries: batch.entries.map(entry => ({
+            id: entry.id, body: entry.body, scope: entry.entry?.scope,
+          })),
+        }),
         label: promptSpec.label,
       },
       raw => {
         const array = extractJsonArray(raw, ['relations', 'items', 'results', 'data']);
-        if (!array) throw new InputError('Wiki comparison did not return a JSON array');
+        if (!array) throw new InputError('Batch wiki comparison did not return a JSON array');
+        for (const value of array) {
+          if (!value || typeof value !== 'object' || Array.isArray(value)) {
+            throw new InputError('Batch wiki comparison item must be a JSON object');
+          }
+          const { cid, id, relation } = value as Record<string, unknown>;
+          if (typeof cid !== 'string' || !cidToItem.has(cid)) {
+            throw new InputError('Batch wiki comparison item has missing or unknown cid');
+          }
+          if (relation !== 'conflict' && relation !== 'overlap') {
+            throw new InputError(`Batch wiki comparison item for ${cid} has invalid relation`);
+          }
+          if (typeof id !== 'string' || !cidAllowedEntries.get(cid)?.has(id)) {
+            throw new InputError(`Batch wiki comparison item for ${cid} has missing or invalid entry id`);
+          }
+        }
         return array;
       },
-      'Return ONLY a JSON array of {"id":"supplied entry ID","relation":"conflict|overlap"} or [].',
+      'Return ONLY a JSON array of {"cid":"c1","id":"supplied entry ID","relation":"conflict|overlap"} or [].',
     );
-    const known = new Map(matches.map(entry => [entry.id, entry]));
     for (const value of parsed) {
       if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-      const { id, relation } = value as Record<string, unknown>;
-      if (typeof id !== 'string' || (relation !== 'conflict' && relation !== 'overlap')) continue;
-      const entry = known.get(id);
-      if (entry && !related.some(item => item.id === id)) related.push({ id, relation, sources: entry.sources });
+      const { cid, id, relation } = value as Record<string, unknown>;
+      if (typeof cid !== 'string' || typeof id !== 'string' || (relation !== 'conflict' && relation !== 'overlap')) continue;
+      const item = cidToItem.get(cid);
+      const entry = cidAllowedEntries.get(cid)?.get(id);
+      if (!item || !entry) continue;
+      const list = byProposal.get(item.proposalIndex)!;
+      if (!list.some(existing => existing.id === id)) {
+        list.push({ id, relation, sources: entry.sources });
+      }
     }
+    return byProposal;
+  } catch (error) {
+    if (!(error instanceof InputError)) throw error;
+    // 若批量格式解析在纠偏后仍失败，则自动回退到原逐条比对保证不损召回。
+    for (const item of batch.items) {
+      byProposal.set(item.proposalIndex, await compareSingleWithMatches(item.content, item.matches, model));
+    }
+    return byProposal;
   }
+}
 
-  for (const item of heuristic) {
-    if (!related.some(existing => existing.id === item.id)) {
-      related.push({
+async function compareProposals(
+  wiki: Wiki,
+  session: string,
+  proposalList: Array<Pick<Candidate, 'id' | 'content' | 'sources' | 'candidate_kind'>>,
+  model: () => LlmClient,
+  options?: HarvestOptions,
+): Promise<Array<Candidate['related_entries']>> {
+  const results: Array<Candidate['related_entries']> = new Array(proposalList.length).fill(undefined);
+  if (!wiki.readableIndexPath() && !wiki.hasWiki()) return results;
+
+  const activePages = wiki.hasWiki()
+    ? readWikiPages(wiki.root).filter(page => page.entry?.status === 'active')
+    : [];
+  const heuristicTargets = activePages.map(page => ({
+    id: page.id,
+    title: page.title,
+    content: page.body,
+    scope: page.entry?.scope,
+    sources: page.sources,
+  }));
+
+  const preparedWithLlm: PreparedReferenceCheck[] = [];
+  for (let index = 0; index < proposalList.length; index++) {
+    const proposal = proposalList[index]!;
+    if (wiki.getEntriesByExactBody(proposal.content).length > 0) continue;
+    const heuristic: NonNullable<Candidate['related_entries']> = findHeuristicConflicts(
+      { content: proposal.content },
+      heuristicTargets,
+      { maxResults: 5 },
+    )
+      .filter(item => item.relation !== 'same_content')
+      .map(item => ({
         id: item.id,
         relation: item.relation === 'conflict' ? 'conflict' : 'overlap',
         sources: item.sources ?? [],
-      });
+      }));
+    const matches = wiki.search(proposal.content, { limit: 5, trackUsage: false }).results
+      .map(hit => wiki.getEntry(hit.id))
+      .filter((entry): entry is WikiEntryMatch => entry?.entry?.status === 'active');
+    if (matches.length) {
+      preparedWithLlm.push({ proposalIndex: index, content: proposal.content, matches, heuristic });
+    } else if (heuristic.length) {
+      results[index] = heuristic;
     }
   }
-  return related.length ? related : undefined;
+  if (!preparedWithLlm.length) return results;
+
+  const configuredBatch = options?.batchCompare ?? memoryModelSettings(wiki.root).batchCompare ?? false;
+  const maxBatchSize = Math.max(1, Math.min(12, options?.compareBatchSize ?? DEFAULT_COMPARE_BATCH_SIZE));
+  const maxChars = Math.max(2_000, options?.compareMaxChars ?? DEFAULT_COMPARE_MAX_CHARS);
+  const concurrency = Math.max(1, Math.min(4, options?.compareConcurrency ?? DEFAULT_COMPARE_CONCURRENCY));
+
+  if (!configuredBatch || maxBatchSize <= 1 || preparedWithLlm.length === 1) {
+    await runWithConcurrency(preparedWithLlm, concurrency, async (item, idx) => {
+      const startedAt = Date.now();
+      options?.onProgress?.({
+        phase: 'compare',
+        session,
+        index: idx + 1,
+        total: preparedWithLlm.length,
+        status: 'start',
+      });
+      const llmRelated = await compareSingleWithMatches(item.content, item.matches, model);
+      results[item.proposalIndex] = mergeRelatedEntries(llmRelated, item.heuristic);
+      options?.onProgress?.({
+        phase: 'compare',
+        session,
+        index: idx + 1,
+        total: preparedWithLlm.length,
+        status: 'done',
+        durationMs: Date.now() - startedAt,
+      });
+    });
+    return results;
+  }
+
+  const batches = packCompareBatches(preparedWithLlm, maxBatchSize, maxChars);
+  await runWithConcurrency(batches, concurrency, async (batch, idx) => {
+    const startedAt = Date.now();
+    options?.onProgress?.({
+      phase: 'compare',
+      session,
+      index: idx + 1,
+      total: batches.length,
+      status: 'start',
+      batchSize: batch.items.length,
+      entriesCount: batch.entries.length,
+    });
+    const batchMap = await compareBatchWithFallback(batch, model);
+    for (const item of batch.items) {
+      results[item.proposalIndex] = mergeRelatedEntries(batchMap.get(item.proposalIndex) ?? [], item.heuristic);
+    }
+    options?.onProgress?.({
+      phase: 'compare',
+      session,
+      index: idx + 1,
+      total: batches.length,
+      status: 'done',
+      batchSize: batch.items.length,
+      entriesCount: batch.entries.length,
+      durationMs: Date.now() - startedAt,
+    });
+  });
+  return results;
 }
 
 function appendReferenceSources(wiki: Wiki, closeout: string, candidate: Candidate): boolean {
@@ -296,6 +614,69 @@ function addCloseoutColumn(db: ReturnType<typeof openDb>, column: 'session_id' |
   }
 }
 
+function ensureCandidateRoutesTable(db: ReturnType<typeof openDb>): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS candidate_routes (
+    closeout_id TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    route TEXT NOT NULL,
+    status TEXT NOT NULL,
+    skill_id TEXT,
+    design_task_id TEXT,
+    design_receipt_id TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (closeout_id, candidate_id)
+  )`);
+}
+
+export function recordCandidateRoute(wiki: Wiki, input: {
+  closeoutId: string;
+  candidateId: string;
+  route: CandidateRouteState['route'];
+  status: CandidateRouteState['status'];
+  skillId?: string;
+  designTaskId?: string;
+  designReceiptId?: string;
+}): CandidateRouteState {
+  const path = ledgerPath(wiki);
+  mkdirSync(dirname(path), { recursive: true });
+  const db = openDb(path);
+  try {
+    ensureCandidateRoutesTable(db);
+    const updatedAt = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO candidate_routes (
+        closeout_id, candidate_id, route, status, skill_id, design_task_id, design_receipt_id, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(closeout_id, candidate_id) DO UPDATE SET
+        route = excluded.route,
+        status = excluded.status,
+        skill_id = COALESCE(excluded.skill_id, candidate_routes.skill_id),
+        design_task_id = COALESCE(excluded.design_task_id, candidate_routes.design_task_id),
+        design_receipt_id = COALESCE(excluded.design_receipt_id, candidate_routes.design_receipt_id),
+        updated_at = excluded.updated_at
+    `).run(
+      input.closeoutId,
+      input.candidateId,
+      input.route,
+      input.status,
+      input.skillId ?? null,
+      input.designTaskId ?? null,
+      input.designReceiptId ?? null,
+      updatedAt,
+    );
+    return {
+      route: input.route,
+      status: input.status,
+      ...(input.skillId ? { skill_id: input.skillId } : {}),
+      ...(input.designTaskId ? { design_task_id: input.designTaskId } : {}),
+      ...(input.designReceiptId ? { design_receipt_id: input.designReceiptId } : {}),
+      updated_at: updatedAt,
+    };
+  } finally {
+    db.close();
+  }
+}
+
 export function readHarvest(wiki: Wiki, project: string, receipt: string) {
   const id = closeoutId(requireText(project, 'source project ID'), requireText(receipt, 'completion receipt ID'));
   const path = ledgerPath(wiki);
@@ -313,9 +694,32 @@ export function readHarvest(wiki: Wiki, project: string, receipt: string) {
       receipt_id?: string | null;
     } | undefined;
     if (!row) throw new NotFoundError('Completion has not been harvested');
+    const candidates = JSON.parse(String(row.candidates)) as Candidate[];
+    const hasRoutes = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'candidate_routes' AND type = 'table'").get());
+    if (hasRoutes) {
+      const routes = db.prepare('SELECT candidate_id, route, status, skill_id, design_task_id, design_receipt_id, updated_at FROM candidate_routes WHERE closeout_id = ?')
+        .all(id) as Array<{
+          candidate_id: string; route: CandidateRouteState['route']; status: CandidateRouteState['status'];
+          skill_id: string | null; design_task_id: string | null; design_receipt_id: string | null; updated_at: string;
+        }>;
+      const routeMap = new Map(routes.map(item => [item.candidate_id, item]));
+      for (const candidate of candidates) {
+        const state = routeMap.get(candidate.id);
+        if (state) {
+          candidate.route_state = {
+            route: state.route,
+            status: state.status,
+            ...(state.skill_id ? { skill_id: state.skill_id } : {}),
+            ...(state.design_task_id ? { design_task_id: state.design_task_id } : {}),
+            ...(state.design_receipt_id ? { design_receipt_id: state.design_receipt_id } : {}),
+            updated_at: state.updated_at,
+          };
+        }
+      }
+    }
     return {
       id,
-      candidates: JSON.parse(String(row.candidates)) as Candidate[],
+      candidates,
       ...(row.session_id ? { session_id: row.session_id } : {}),
       ...(row.receipt_id ? { receipt_id: row.receipt_id } : {}),
     };
@@ -402,6 +806,7 @@ export async function harvestConversation(
   project: string,
   conversation: { host: string; session: string; messages: ConversationMessage[] },
   model: () => LlmClient,
+  options?: HarvestOptions,
 ) {
   if (!conversation.messages.length) throw new InputError('Conversation has no extractable messages');
   validateConversationMessages(conversation.messages);
@@ -415,11 +820,11 @@ export async function harvestConversation(
     timestamp,
     messages: conversation.messages,
   };
-  return harvestResolvedCompletion(wiki, project, completion, model);
+  return harvestResolvedCompletion(wiki, project, completion, model, options);
 }
 
 export async function harvestCompletion(wiki: Wiki, project: string, value: unknown, model: () => LlmClient,
-  sessionDirectory?: string) {
+  sessionDirectory?: string, options?: HarvestOptions) {
   const completion = parseReceipt(value);
   const receipt = object(value);
   if (receipt.schema_version === 'transition-receipt/2.0') {
@@ -430,10 +835,10 @@ export async function harvestCompletion(wiki: Wiki, project: string, value: unkn
     }
     if (sessionDirectory) appendRunEvidence(completion, sessionDirectory);
   }
-  return harvestResolvedCompletion(wiki, project, completion, model);
+  return harvestResolvedCompletion(wiki, project, completion, model, options);
 }
 
-async function harvestResolvedCompletion(wiki: Wiki, project: string, completion: Completion, model: () => LlmClient) {
+async function harvestResolvedCompletion(wiki: Wiki, project: string, completion: Completion, model: () => LlmClient, options?: HarvestOptions) {
   project = requireText(project, 'source project ID');
   if (completion.skill && maintenanceSkills.has(completion.skill.id)) {
     throw new InputError('Maintenance Skill completions are excluded from harvesting');
@@ -457,19 +862,33 @@ async function harvestResolvedCompletion(wiki: Wiki, project: string, completion
     const saved = previous();
     if (saved) return { id: identity, replayed: true, candidates: saved, ...metadata };
     const extracted = completion.messages.length ? await extractMemoryInputs(completion.messages, {
-      llm: model(), session: completion.session, agentMemoryPrompt: buildCloseoutHarvestPrompt(),
+      llm: model(),
+      session: completion.session,
+      agentMemoryPrompt: buildCloseoutHarvestPrompt(),
+      onProgress: options?.onProgress ? event => options.onProgress!({ ...event, session: completion.session }) : undefined,
     }) : [];
-    const proposals: Array<Pick<Candidate, 'id' | 'content' | 'sources'> & {
+    const proposals: Array<Pick<Candidate, 'id' | 'content' | 'sources' | 'candidate_kind'> & {
       related: Candidate['related_entries'];
     }> = [];
+    const grouped = new Map<string, Omit<(typeof proposals)[number], 'related'>>();
     for (const item of extracted) {
       if (!item.sourceMessageIds?.length) continue;
-      proposals.push({
+      const kind = item.type === 'constraint' || item.type === 'workflow_issue' || item.type === 'deterministic_check' ? item.type : undefined;
+      const key = JSON.stringify([kind ?? 'reference', item.content.trim()]);
+      const sources = item.sourceMessageIds.map(source => `receipt:${project}:${completion.id}#${source}`);
+      const existing = grouped.get(key);
+      if (existing) existing.sources = [...new Set([...existing.sources, ...sources])];
+      else grouped.set(key, {
         id: createHash('sha256').update(JSON.stringify([identity, item.id])).digest('hex'),
         content: item.content,
-        sources: item.sourceMessageIds.map(source => `receipt:${project}:${completion.id}#${source}`),
-        related: wiki.getEntriesByExactBody(item.content).length === 0 ? await compareReferences(wiki, item.content, model) : undefined,
+        ...(kind ? { candidate_kind: kind } : {}),
+        sources: [...new Set(sources)],
       });
+    }
+    const proposalList = [...grouped.values()];
+    const relatedList = await compareProposals(wiki, completion.session, proposalList, model, options);
+    for (let index = 0; index < proposalList.length; index++) {
+      proposals.push({ ...proposalList[index]!, related: relatedList[index] });
     }
     const replay = previous();
     if (replay) return { id: identity, replayed: true, candidates: replay, ...metadata };
@@ -486,8 +905,9 @@ async function harvestResolvedCompletion(wiki: Wiki, project: string, completion
         } : {}),
       };
     });
-    const pending = candidates.filter(candidate => !appendReferenceSources(wiki, identity, candidate));
+    const pending = candidates.filter(candidate => candidate.candidate_kind !== undefined || !appendReferenceSources(wiki, identity, candidate));
     if (pending.length !== candidates.length && !wiki.readableIndexPath()) wiki.build();
+    const scope = resolve(wiki.root) === resolve(evolveDir(homedir())) ? 'global' : 'project';
     const result = transaction(db, () => {
       const savedReplay = previous();
       if (savedReplay) return { id: identity, replayed: true, candidates: savedReplay, ...metadata };
@@ -495,6 +915,25 @@ async function harvestResolvedCompletion(wiki: Wiki, project: string, completion
         .run(identity, payloadHash, JSON.stringify(pending), metadata.session_id, metadata.receipt_id);
       return { id: identity, replayed: false, candidates: pending, ...metadata };
     });
+    if (!result.replayed) {
+      for (const candidate of pending) {
+        for (const rel of candidate.related_entries ?? []) {
+          if (rel.relation !== 'conflict' && rel.relation !== 'overlap') continue;
+          upsertConflict(wiki.root, {
+            leftId: `candidate:${identity}:${candidate.id}`,
+            rightId: rel.id,
+            leftKind: 'candidate',
+            rightKind: 'wiki',
+            scope,
+            relation: rel.relation,
+            reason: `Harvest candidate (${candidate.candidate_kind ?? 'reference'}) ${rel.relation} with ${rel.id}`,
+            detectedBy: 'kb_harvest',
+            status: 'open',
+            evidence: [...candidate.sources, ...rel.sources],
+          });
+        }
+      }
+    }
     return result;
   } finally {
     db.close();
@@ -521,6 +960,7 @@ export function readCloseoutCandidate(wiki: Wiki, closeoutId: string, candidateI
 export function publishReference(wiki: Wiki, closeoutId: string, candidateId: string, title: string, entry?: string) {
   title = requireText(title, 'reference title');
   const candidate = readCloseoutCandidate(wiki, closeoutId, candidateId);
+  if (candidate.candidate_kind) throw new InputError('Classified constraint or process candidate requires explicit review and routing before publication');
   const id = entry === undefined ? `entries/${candidateId}` : requireText(entry, 'Wiki entry ID');
   if (candidate.matched_entry || candidate.related_entries?.length) {
     throw new InputError('Candidate has related Wiki entries; review the relationship and stage a Wiki change');

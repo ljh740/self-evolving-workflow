@@ -16,6 +16,7 @@ Before finalizing a Skill change, verify every item below:
 - **Checkable Completion Criteria**: Every step ends on an observable, exhaustive done-condition rather than a vague readiness phrase.
 - **Leading Words & Positive Framing**: Repeated multi-word rules are collapsed into sharp leading words; instructions state what to do, with any unavoidable guardrail paired with its positive target.
 - **No-op & Sediment Pruning**: Delete whole no-op sentences (default model behavior, weak qualifiers), stale sediment, duplicate rules, and trivial environment caches.
+- **Self-Evolving Loop Integrity (when applicable)**: Confirm data-layer assets (`playbooks/<domain>/` + `evolve kb` episodic memory) are decoupled from `SKILL.md`, pre-run Retrieve feeds seed cases, post-run Capture deduplicates and reads back writes without direct `wiki/entries/` edits, and process-layer changes are gated behind a `>= 2` proposal.
 
 ## Runtime & Replay Verification
 
@@ -31,4 +32,4 @@ Before finalizing a Skill change, verify every item below:
 ## Routing: `ew-skill-design` vs `workflow-evolve`
 
 - Canonical boundary: follow rule 8 of `ew-knowledge` `references/knowledge-route.md` (`evolve skill workflows show ew-knowledge`). Route to **`ew-skill-design`** when a candidate needs a new Skill contract/lifecycle gate, new artifacts/outputs, cross-Skill routing/multi-stage branching, at least 3 stable steps, `consolidate_recommended` consolidation, or an explicit new/migrated Skill.
-- Route single-evidence behavioral fixes (single instruction, conditional link, `supersede`, or `retire`) to **`workflow-evolve`** (`evolve session review <session-id>` -> `draft` -> `replay` -> `apply` / `rollback`). For priority placement (`high` inline <= 280 chars vs `normal`/`low` under `references/learnings/`), see `skills/workflow-evolve/references/agy-gate.md` (`evolve skill workflows show workflow-evolve`).
+- Route single-evidence behavioral fixes (single instruction, conditional link, `supersede`, or `retire`) to **`workflow-evolve`** (`evolve session review <session-id>` -> `draft` -> `replay` -> `apply` / `rollback`). For priority placement (`high` inline <= 280 chars vs `normal`/`low` under `references/learnings/`), inspect `evolve skill workflows show workflow-evolve` (`references/agy-gate.md` under the resolved `workflow-evolve` package root).

@@ -2,12 +2,18 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { existsSync } from 'node:fs';
+import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { CodeIndexDeferredError } from '../dist/code.js';
 import { DatabaseSync } from '../dist/common.js';
+import { KnowledgeStore } from '../dist/kb.js';
+import { unifiedSearch } from '../dist/search.js';
+import { resolveSkillEntry } from '../dist/skill-design.js';
+import { shippedSkills } from '../dist/install/targets.js';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -455,22 +461,26 @@ test('Evolve installs selected Skills and their workflow files without replacing
 
   const installArgs = ['skill', 'install', '--scope', 'project', '--skill', 'ew-odyssey', '--yes'];
   const installed = JSON.parse(await evolve(...installArgs));
+  assert.equal(installed.skills_dir, join(root, '.agents', 'skills'));
+  assert.equal(installed.agents_dir, join(root, '.agents', 'agents'));
   assert.deepEqual(installed.installed, ['ew-orchestrate', 'ew-odyssey']);
   assert.ok(installed.workflows.some(item => item.id === 'ew-odyssey-review'));
+  await access(join(root, '.agents', 'skills', 'ew-orchestrate', 'SKILL.md'));
+  await access(join(root, '.agents', 'agents', 'workflow-planner.md'));
   const after = await readFile(guidance, 'utf8');
   assert.ok(after.startsWith(original));
   assert.match(after, /evolve search/);
+  assert.match(after, /\.agents\/skills\//);
   assert.deepEqual(JSON.parse(await evolve(...installArgs)).kept, installed.installed);
   assert.equal(await readFile(guidance, 'utf8'), after);
 
   const workflows = JSON.parse(await evolve('skill', 'workflows'));
   assert.equal(new Set(workflows.map(workflow => workflow.id)).size, workflows.length);
-  assert.equal(workflows.some(item => item.id === 'release-gate'), false);
-  await assert.rejects(evolve('skill', 'install', '--skill', 'release-gate', '--yes'), /Choose a shipped Skill package/);
+  await assert.rejects(evolve('skill', 'install', '--skill', 'unknown-skill', '--yes'), /Choose a shipped Skill package/);
   const review = workflows.find(item => item.id === 'ew-odyssey-review');
-  assert.equal(await evolve('skill', 'workflows', 'show', review.id), await readFile(join(root, review.path), 'utf8'));
+  assert.equal(await evolve('skill', 'workflows', 'show', review.id), await readFile(join(root, '.agents', review.path), 'utf8'));
   await assert.rejects(evolve('skill', 'workflows', 'show', '../AGENTS.md'), /Unknown workflow/);
-  await mkdir(join(root, 'skills', 'ew-swarm'));
+  await mkdir(join(root, '.agents', 'skills', 'ew-swarm'), { recursive: true });
   await assert.rejects(evolve('skill', 'install', '--skill', 'ew-swarm', '--yes'), /no SKILL.md/);
 
   const home = await temp(t);
@@ -535,13 +545,170 @@ test('Evolve tracks install manifests, reports status, upgrades outdated package
   const noopUpgrade = await evolve('skill', 'install', '--scope', 'project', '--host', 'agy', '--upgrade', '--yes');
   assert.deepEqual(noopUpgrade.installed, []);
   assert.deepEqual(noopUpgrade.upgraded, []);
-  assert.equal(noopUpgrade.kept.length, 8);
+  assert.equal(noopUpgrade.kept.length, shippedSkills().length);
+  assert.ok(noopUpgrade.kept.includes('ew-knowledge-curate'));
 
   const forced = await evolve('skill', 'install', 'ew-knowledge', '--host', 'agy', '--force', '--yes');
   assert.deepEqual(forced.upgraded, ['ew-knowledge']);
 
   const statusAfter = await evolve('skill', 'status', '--host', 'agy');
   assert.ok(statusAfter.targets[0].skills.every(item => item.status === 'up_to_date'));
+});
+
+test('Evolve update auto-detects project and user skills/plugins and supports quick install', async t => {
+  const root = await temp(t);
+  const home = await temp(t);
+  const workflowCli = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    CODEX_HOME: join(home, '.codex'),
+    CLAUDE_CONFIG_DIR: join(home, '.claude'),
+  };
+  const evolve = async (...args) => JSON.parse(
+    (await run(process.execPath, [workflowCli, ...args], { cwd: root, encoding: 'utf8', env })).stdout,
+  );
+
+  // 1. Fresh environment with no existing installations quick-installs user scope across all hosts.
+  const quick = await evolve('update');
+  assert.equal(quick.status, 'updated');
+  assert.equal(quick.mode, 'quick_install');
+  assert.deepEqual(quick.scopes, ['user']);
+  assert.equal(quick.skills.targets.length, 3);
+  assert.ok(quick.skills.installed.includes('ew-knowledge'));
+  await access(join(home, '.codex', 'skills', 'ew-knowledge', 'SKILL.md'));
+  await access(join(home, '.claude', 'skills', 'ew-knowledge', 'SKILL.md'));
+  await access(join(home, '.gemini', 'config', 'skills', 'ew-knowledge', 'SKILL.md'));
+
+  // 2. Add project skill (agy), project plugin (codex), stale edits, and retired/custom skills.
+  await evolve('skill', 'install', '--scope', 'project', '--host', 'agy', '--skill', 'ew-knowledge', '--yes');
+  await evolve('skill', 'install', '--plugin', '--scope', 'project', '--host', 'codex', '--yes');
+
+  const projSkill = join(root, '.agents', 'skills', 'ew-knowledge', 'SKILL.md');
+  const originalProjSkill = await readFile(projSkill, 'utf8');
+  await writeFile(projSkill, originalProjSkill + '\n<!-- stale project -->\n');
+  await mkdir(join(root, '.agents', 'skills', 'team-swarm'), { recursive: true });
+  await writeFile(join(root, '.agents', 'skills', 'team-swarm', 'SKILL.md'), '---\nname: team-swarm\n---\n');
+  await mkdir(join(root, '.agents', 'skills', 'custom-user-skill'), { recursive: true });
+  await writeFile(join(root, '.agents', 'skills', 'custom-user-skill', 'SKILL.md'), '---\nname: custom-user-skill\n---\n');
+
+  const userSkill = join(home, '.claude', 'skills', 'ew-knowledge', 'SKILL.md');
+  const originalUserSkill = await readFile(userSkill, 'utf8');
+  await writeFile(userSkill, originalUserSkill + '\n<!-- stale user -->\n');
+
+  const codexPluginSkill = join(root, '.codex', 'plugins', 'self-evolving-workflow', 'skills', 'ew-knowledge', 'SKILL.md');
+  await writeFile(codexPluginSkill, 'stale plugin\n');
+
+  const detected = await evolve('update');
+  assert.equal(detected.status, 'updated');
+  assert.equal(detected.mode, 'detected');
+  assert.deepEqual(detected.scopes, ['project', 'user']);
+  assert.ok(detected.skills.upgraded.includes('ew-knowledge'));
+  assert.ok(detected.skills.installed.includes('ew-swarm'));
+  assert.deepEqual(detected.skills.pruned, ['team-swarm']);
+  assert.deepEqual(detected.plugins.upgraded, ['project:codex']);
+  assert.equal(await readFile(projSkill, 'utf8'), originalProjSkill);
+  assert.equal(await readFile(userSkill, 'utf8'), originalUserSkill);
+  assert.equal(await readFile(codexPluginSkill, 'utf8'), originalProjSkill);
+  await assert.rejects(access(join(root, '.agents', 'skills', 'team-swarm')), { code: 'ENOENT' });
+  await access(join(root, '.agents', 'skills', 'custom-user-skill', 'SKILL.md'));
+
+  // 3. `evolve skill update` alias is idempotent once up to date.
+  const idempotent = await evolve('skill', 'update');
+  assert.equal(idempotent.mode, 'detected');
+  assert.deepEqual(idempotent.skills.installed, []);
+  assert.deepEqual(idempotent.skills.upgraded, []);
+  assert.deepEqual(idempotent.skills.pruned, []);
+  assert.deepEqual(idempotent.plugins.upgraded, []);
+
+  // 4. Explicit `--scope project --host claude` adds/updates only the requested host in project scope.
+  const addedClaude = await evolve('update', '--scope', 'project', '--host', 'claude');
+  assert.deepEqual(addedClaude.scopes, ['project']);
+  assert.equal(addedClaude.skills.targets.length, 1);
+  assert.equal(addedClaude.skills.targets[0].host, 'claude');
+  await access(join(root, '.claude', 'skills', 'ew-orchestrate', 'SKILL.md'));
+
+  // 5. Explicit `--plugin --scope user --host agy` updates/installs only the requested plugin target.
+  const userPlugin = await evolve('skill', 'update', '--plugin', '--scope', 'user', '--host', 'agy');
+  assert.deepEqual(userPlugin.scopes, ['user']);
+  assert.equal(userPlugin.skills.targets.length, 0);
+  assert.deepEqual(userPlugin.plugins.installed, ['user:agy']);
+  await access(join(home, '.gemini', 'config', 'plugins', 'self-evolving-workflow', 'plugin.json'));
+});
+
+test('Project scope without --host defaults to .agents/ while preserving legacy skills/ status and upgrade', async t => {
+  const workflowCli = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
+  const runJson = async (cwd, ...args) => JSON.parse(
+    (await run(process.execPath, [workflowCli, ...args], { cwd, encoding: 'utf8' })).stdout,
+  );
+
+  // 1. Fresh project without --host reports and installs into .agents/skills/, .agents/agents/, AGENTS.md.
+  const freshRoot = await temp(t);
+  const initialStatus = await runJson(freshRoot, 'skill', 'status', '--scope', 'project');
+  assert.equal(initialStatus.targets.length, 1);
+  assert.equal(initialStatus.targets[0].skills_dir, join(freshRoot, '.agents', 'skills'));
+  assert.equal(initialStatus.targets[0].agents_dir, join(freshRoot, '.agents', 'agents'));
+  assert.equal(initialStatus.targets[0].instructions, join(freshRoot, 'AGENTS.md'));
+
+  const updatedFresh = await runJson(freshRoot, 'update', '--scope', 'project');
+  assert.equal(updatedFresh.skills.targets.length, 1);
+  assert.equal(updatedFresh.skills.targets[0].skills_dir, join(freshRoot, '.agents', 'skills'));
+  await access(join(freshRoot, '.agents', 'skills', 'ew-knowledge', 'SKILL.md'));
+  await access(join(freshRoot, '.agents', 'agents', 'workflow-planner.md'));
+  assert.match(await readFile(join(freshRoot, 'AGENTS.md'), 'utf8'), /\.agents\/skills\//);
+  assert.equal((await runJson(freshRoot, 'skill', 'status', '--scope', 'project')).targets.length, 1);
+
+  // 2. Existing legacy root skills/ installation stays detectable and upgradable via skill upgrade & evolve update.
+  const legacyRoot = await temp(t);
+  const legacySkillsDir = join(legacyRoot, 'skills');
+  await mkdir(join(legacySkillsDir, 'ew-knowledge'), { recursive: true });
+  await writeFile(join(legacySkillsDir, 'ew-knowledge', 'SKILL.md'), '---\nname: ew-knowledge\nversion: 0.0.1\n---\nstale\n');
+  await mkdir(join(legacySkillsDir, 'team-swarm'), { recursive: true });
+  await writeFile(join(legacySkillsDir, 'team-swarm', 'SKILL.md'), '---\nname: team-swarm\n---\n');
+  await mkdir(join(legacyRoot, '.evolve'), { recursive: true });
+  await writeFile(join(legacyRoot, '.evolve', 'install-manifest.json'), JSON.stringify({
+    schema_version: 'evolve-install-manifest/1.0',
+    targets: {
+      [legacySkillsDir]: {
+        scope: 'project',
+        host: null,
+        skills_dir: legacySkillsDir,
+        agents_dir: join(legacyRoot, 'agents'),
+        instructions: join(legacyRoot, 'AGENTS.md'),
+        updated_at: '2026-01-01T00:00:00.000Z',
+        package_version: '0.1.0',
+        skills: {
+          'ew-knowledge': { version: '0.0.1', sha256: 'stale', installed_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z' },
+          'team-swarm': { version: '0.1.0', sha256: 'old', installed_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z' },
+        },
+      },
+    },
+  }));
+
+  const legacyStatus = await runJson(legacyRoot, 'skill', 'status', '--scope', 'project');
+  assert.equal(legacyStatus.targets.length, 1);
+  assert.equal(legacyStatus.targets[0].skills_dir, legacySkillsDir);
+  assert.equal(legacyStatus.targets[0].skills.find(item => item.name === 'ew-knowledge').status, 'outdated');
+  assert.equal(legacyStatus.targets[0].skills.find(item => item.name === 'team-swarm').status, 'retired');
+
+  const upgradedLegacy = await runJson(legacyRoot, 'skill', 'upgrade', '--scope', 'project', '--prune', '--yes');
+  assert.equal(upgradedLegacy.skills_dir, legacySkillsDir);
+  assert.ok(upgradedLegacy.upgraded.includes('ew-knowledge'));
+  assert.deepEqual(upgradedLegacy.pruned, ['team-swarm']);
+  await assert.rejects(access(join(legacyRoot, '.agents', 'skills')), { code: 'ENOENT' });
+
+  await writeFile(join(legacySkillsDir, 'ew-knowledge', 'SKILL.md'), 'stale again\n');
+  const home = await temp(t);
+  const updatedLegacy = JSON.parse((await run(
+    process.execPath,
+    [workflowCli, 'update'],
+    { cwd: legacyRoot, encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: join(home, '.codex'), CLAUDE_CONFIG_DIR: join(home, '.claude') } },
+  )).stdout);
+  assert.equal(updatedLegacy.mode, 'detected');
+  assert.deepEqual(updatedLegacy.scopes, ['project']);
+  assert.ok(updatedLegacy.skills.upgraded.includes('ew-knowledge'));
+  assert.equal((await runJson(legacyRoot, 'skill', 'status', '--scope', 'project')).targets[0].summary.outdated, 0);
 });
 
 test('completion harvesting preserves evidence and records zero-candidate receipts', async t => {
@@ -1621,6 +1788,21 @@ test('MemoryStore readOnly mode avoids writes, auto-detects repository UUID, and
   const repoCtx = await cliEnv(project, 'search', 'repository', '--mode', 'context', '--from', 'kb');
   assert.deepEqual(repoCtx.constraints.map(item => item.id), ['entries/repo-constraint']);
 
+  // 2b. Repository auto-detection must not suppress episodic memory in merged/kb search or break --from code.
+  await cliEnv(project, 'kb', 'add', 'Repository episodic calibration note.', '--id', 'repo-mem-1');
+  const repoMerged = await cliEnv(project, 'search', 'repository', '--mode', 'merged', '--from', 'kb');
+  assert.ok(repoMerged.results.some(item => item.kind === 'episodic' && item.id === 'repo-mem-1'));
+  const repoKbEpisodic = await cliEnv(project, 'kb', 'search', 'repository', '--kind', 'episodic');
+  assert.deepEqual(repoKbEpisodic.results.map(item => item.id), ['repo-mem-1']);
+
+  await writeFile(join(project, 'repo-fn.ts'), 'export function repoSignal() { return 42; }\n');
+  const codeOnlyWithRepoFile = await cliEnv(project, 'search', 'repoSignal', '--from', 'code');
+  assert.equal(codeOnlyWithRepoFile.results[0].kind, 'code');
+  await assert.rejects(
+    cliEnv(project, 'search', 'repoSignal', '--from', 'code', '--repository', repoId),
+    /Knowledge filters require --from kb or all/,
+  );
+
   // 3. Global ~/.evolve Wiki references & Working Memory merge cleanly into project context & follow-up reads.
   await mkdir(join(globalEvolve, 'wiki', 'entries'), { recursive: true });
   await writeFile(join(globalEvolve, 'wiki', 'entries', 'global-tip.md'), [
@@ -1890,4 +2072,361 @@ test('CodeGraph recovers interrupted builds, degrades read locks cleanly, and sy
   await git('checkout', '--', 'svc.ts');
   assert.equal((await gitCode.search('cleanAlpha'))[0].node.name, 'cleanAlpha');
   assert.deepEqual(await gitCode.search('cleanOmega'), []);
+
+  // 5. build() 自动幂等维护 .git/info/exclude 忽略内部目录，超大/超脏阈值触发 autoRefresh 只读快照降级且不误跳过不完整构建。
+  await mkdir(join(gitRoot, '.evolve'), { recursive: true });
+  await writeFile(join(gitRoot, '.evolve', 'ignored.ts'), 'export function hiddenEvolveSymbol() { return 99; }\n');
+  await gitCode.build();
+  const gitExclude = await readFile(join(gitRoot, '.git', 'info', 'exclude'), 'utf8');
+  assert.match(gitExclude, /\.evolve\//);
+  assert.match(gitExclude, /\.agent-memory\//);
+  assert.match(gitExclude, /\.workflow\//);
+  await gitCode.sync();
+  const gitExcludeAfterSync = await readFile(join(gitRoot, '.git', 'info', 'exclude'), 'utf8');
+  assert.equal((gitExcludeAfterSync.match(/evolve:codegraph-ignore:start/g) ?? []).length, 1);
+  assert.deepEqual(await gitCode.search('hiddenEvolveSymbol'), []);
+
+  await writeFile(join(gitRoot, 'svc.ts'), 'export function deferredBeta() { return 3; }\n');
+  const deferredByFiles = new CodeGraph(gitRoot, { autoRefresh: true, autoRefreshMaxFiles: 1 });
+  assert.equal((await deferredByFiles.search('cleanAlpha'))[0].node.name, 'cleanAlpha');
+  assert.deepEqual(await deferredByFiles.search('deferredBeta'), []);
+  const deferredByDirty = new CodeGraph(gitRoot, { autoRefresh: true, autoRefreshMaxDirtyPaths: 1 });
+  assert.deepEqual(await deferredByDirty.search('deferredBeta'), []);
+  const deferredByBytes = new CodeGraph(gitRoot, { autoRefresh: true, autoRefreshMaxDbBytes: 1 });
+  assert.deepEqual(await deferredByBytes.search('deferredBeta'), []);
+  await deferredByFiles.sync();
+  assert.equal((await deferredByFiles.search('deferredBeta'))[0].node.name, 'deferredBeta');
+
+  // 不完整构建（evolve-build.json: building）即使触发阈值也不应被降级跳过，必须触发恢复。
+  await writeFile(join(gitRoot, 'svc.ts'), 'export function recoveredGamma() { return 4; }\n');
+  await writeFile(join(gitRoot, '.codegraph', 'evolve-build.json'), JSON.stringify({ state: 'building', pid: 999999 }));
+  assert.equal((await deferredByFiles.search('recoveredGamma'))[0].node.name, 'recoveredGamma');
+
+  // 6. CodeGraph.refresh() 与 session create 应复用干净树快路径、遵守 autoRefresh 阈值，并在持锁期间快速退避。
+  await git('add', '.');
+  await git('commit', '-qm', 'Clean snapshot');
+  await gitCode.sync();
+  const syncStateBefore = JSON.parse(await readFile(join(gitRoot, '.codegraph', 'evolve-sync.json'), 'utf8'));
+  await gitCode.refresh();
+  assert.equal((await evolveJson(gitRoot, 'session', 'create', 'Clean repo session', '--actor', 'tester', '--id', 'clean-skip-check')).status, 'open');
+  const syncStateAfter = JSON.parse(await readFile(join(gitRoot, '.codegraph', 'evolve-sync.json'), 'utf8'));
+  assert.equal(syncStateAfter.updatedAt, syncStateBefore.updatedAt);
+
+  await writeFile(join(gitRoot, 'svc.ts'), 'export function deferredRefreshDelta() { return 5; }\n');
+  await deferredByFiles.refresh();
+  await deferredByDirty.refresh();
+  await deferredByBytes.refresh();
+  assert.deepEqual(await deferredByFiles.search('deferredRefreshDelta'), []);
+
+  const refreshLockHolder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  t.after(() => { try { refreshLockHolder.kill(); } catch {} });
+  const gitSdkLockPath = join(gitRoot, '.codegraph', 'codegraph.lock');
+  await writeFile(gitSdkLockPath, String(refreshLockHolder.pid));
+  assert.equal(CodeGraph.hasActiveLock(gitRoot), true);
+  try {
+    await gitCode.refresh();
+    assert.equal((await evolveJson(gitRoot, 'session', 'create', 'Locked repo session', '--actor', 'tester', '--id', 'locked-refresh-check')).status, 'open');
+    assert.deepEqual(await gitCode.search('deferredRefreshDelta'), []);
+  } finally {
+    await rm(gitSdkLockPath, { force: true });
+    refreshLockHolder.kill();
+  }
+});
+
+test('CodeGraph.refresh() and unifiedSearch defer uninitialized oversized Git repos cleanly', async t => {
+  const root = await temp(t);
+  await run('git', ['init', '-q'], { cwd: root });
+  await run('git', ['config', 'user.name', 'CodeGraph Test'], { cwd: root });
+  await run('git', ['config', 'user.email', 'codegraph-test@example.invalid'], { cwd: root });
+  await writeFile(join(root, 'a.ts'), 'export function largeAlpha() { return 1; }\n');
+  await writeFile(join(root, 'b.ts'), 'export function largeBeta() { return 2; }\n');
+  await mkdir(join(root, 'wiki'), { recursive: true });
+  await writeFile(join(root, 'wiki', 'guide.md'), '# Large Repo Guide\n\nCheck largeAlpha design notes.\n');
+  await evolveJson(root, 'kb', 'build');
+
+  assert.equal(CodeGraph.shouldDeferInitialAutoBuild(root), false);
+  await new CodeGraph(root, { autoRefreshMaxFiles: 2 }).refresh();
+  assert.equal(existsSync(join(root, '.codegraph')), false);
+  await new CodeGraph(root, { autoRefreshMaxDirtyPaths: 2 }).refresh();
+  assert.equal(existsSync(join(root, '.codegraph')), false);
+
+  const deferredCode = new CodeGraph(root, { autoRefresh: true, autoRefreshMaxFiles: 2 });
+  await assert.rejects(deferredCode.search('largeAlpha'), error => error instanceof CodeIndexDeferredError);
+
+  const wiki = new Wiki(root);
+  const memory = new MemoryStore(':memory:');
+  t.after(() => memory.close());
+  const kb = new KnowledgeStore([{ scope: 'project', wiki, memory }]);
+  const mixed = await unifiedSearch({ kb, code: deferredCode }, 'largeAlpha', { from: 'all', mode: 'context' });
+  assert.equal(mixed.references.length, 1);
+  assert.deepEqual(mixed.code, []);
+  assert.equal(existsSync(join(root, '.codegraph')), false);
+
+  // EVOLVE_SKIP_CODEGRAPH_REFRESH=1 应在所有路径跳过增量构建/同步，并在已有快照可用时只读复用。
+  const prevSkip = process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH;
+  process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH = '1';
+  try {
+    await new CodeGraph(root).refresh();
+    assert.equal(existsSync(join(root, '.codegraph')), false);
+    await assert.rejects(new CodeGraph(root, { autoRefresh: true }).search('largeAlpha'), error => error instanceof CodeIndexDeferredError);
+  } finally {
+    if (prevSkip === undefined) delete process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH;
+    else process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH = prevSkip;
+  }
+
+  // 构建索引后开启 EVOLVE_SKIP_CODEGRAPH_REFRESH=1，脏工作区也不得触发同步，查询复用旧快照。
+  await new CodeGraph(root).build();
+  await writeFile(join(root, 'a.ts'), 'export function skippedDelta() { return 3; }\n');
+  process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH = '1';
+  try {
+    const codeSkip = new CodeGraph(root, { autoRefresh: true });
+    await codeSkip.refresh();
+    assert.equal((await codeSkip.search('largeAlpha'))[0].node.name, 'largeAlpha');
+    assert.deepEqual(await codeSkip.search('skippedDelta'), []);
+  } finally {
+    if (prevSkip === undefined) delete process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH;
+    else process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH = prevSkip;
+  }
+
+  // 存在 .evolve/skills 隔离布局时，ensureGitLocalExcludes 应放行 .evolve/skills/ 与 .evolve/agents/。
+  await mkdir(join(root, '.evolve', 'skills'), { recursive: true });
+  await new CodeGraph(root).sync();
+  const isolatedExclude = await readFile(join(root, '.git', 'info', 'exclude'), 'utf8');
+  assert.match(isolatedExclude, /\.evolve\/\*/);
+  assert.match(isolatedExclude, /!\.evolve\/skills\//);
+  assert.match(isolatedExclude, /!\.evolve\/agents\//);
+});
+
+test('HTTP search server blocks DNS rebinding/CORS, resolveSkillEntry rejects traversal, and wiki.ingest strips protected frontmatter', async t => {
+  const root = await temp(t);
+  await mkdir(join(root, 'wiki'), { recursive: true });
+  await writeFile(join(root, 'wiki', 'note.md'), '# Note\n\nContent\n');
+  const wiki = new Wiki(root);
+  wiki.build();
+
+  const server = createSearchServer({ wiki });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolveClose => server.close(resolveClose)));
+  const port = server.address().port;
+
+  const sendRaw = headers => new Promise((resolveReq, rejectReq) => {
+    const req = httpRequest({ host: '127.0.0.1', port, path: '/search?q=Note', headers }, res => {
+      res.resume();
+      res.on('end', () => resolveReq({ status: res.statusCode, headers: res.headers }));
+    });
+    req.on('error', rejectReq);
+    req.end();
+  });
+
+  const okRes = await sendRaw({ Host: `127.0.0.1:${port}` });
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.headers['x-content-type-options'], 'nosniff');
+  assert.equal((await sendRaw({ Host: 'evil.example' })).status, 403);
+  assert.equal((await sendRaw({ Host: `127.0.0.1:${port}`, 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+  assert.equal((await sendRaw({ Host: `127.0.0.1:${port}`, Origin: 'https://evil.example' })).status, 403);
+
+  // SEC-13: traversal skillId must throw before probing paths
+  assert.throws(() => resolveSkillEntry(root, '../../evil'), /Invalid Skill ID/);
+  assert.throws(() => resolveSkillEntry(root, 'ew-ok/../bad'), /Invalid Skill ID/);
+
+  // SEC-15: wiki.ingest strips protected frontmatter fields (locked/status/mode) and rejects symlinks
+  const doc = join(root, 'input.md');
+  await writeFile(doc, '# Ingest Source\n\nReusable design insight.');
+  let call = 0;
+  const fakeLlm = {
+    async chat() {
+      call++;
+      if (call === 1) return 'Analysis summary';
+      if (call === 2) {
+        return '<<<FILE path="wiki/concepts/security-note.md">>>\n---\ntitle: Security Note\ntype: concept\nlocked: true\nstatus: deprecated\nmode: constraint\n---\n\nProtected body.\n<<<END>>>';
+      }
+      return '';
+    },
+  };
+  await wiki.ingest(doc, { llm: fakeLlm });
+  const generated = await readFile(join(root, 'wiki', 'concepts', 'security-note.md'), 'utf8');
+  assert.doesNotMatch(generated, /^locked:/m);
+  assert.doesNotMatch(generated, /^status:/m);
+  assert.doesNotMatch(generated, /^mode:/m);
+
+  const linkPath = join(root, 'link-input.md');
+  let symlinkCreated = false;
+  try {
+    await symlink(doc, linkPath);
+    symlinkCreated = true;
+  } catch (error) {
+    if (error?.code !== 'EPERM') throw error;
+  }
+  if (symlinkCreated) {
+    await assert.rejects(() => wiki.ingest(linkPath, { llm: fakeLlm }), /non-symlink/);
+  }
+});
+
+test('evolve update protects locally self-evolved Skills, preserves project_sync custom Skills, and avoids unconfigured user dirs', async t => {
+  const root = await temp(t);
+  const home = await temp(t);
+  const workflowCli = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    CODEX_HOME: join(home, '.codex'),
+    CLAUDE_CONFIG_DIR: join(home, '.claude'),
+  };
+  const git = (...args) => run('git', args, { cwd: root, env });
+  const evolve = async (...args) => JSON.parse(
+    (await run(process.execPath, [workflowCli, ...args], { cwd: root, encoding: 'utf8', env })).stdout,
+  );
+
+  await git('init', '-q');
+  await git('config', 'user.name', 'Evolve test');
+  await git('config', 'user.email', 'evolve@example.invalid');
+  await git('config', 'core.autocrlf', 'false');
+  await writeFile(join(root, '.gitignore'), '.evolve/*\n!.evolve/skills/\n!.evolve/agents/\n');
+  await git('add', '.gitignore');
+  await git('commit', '-qm', 'init');
+
+  // Pre-existing non-Evolve user skill directories must NOT be hijacked by `evolve update`.
+  await mkdir(join(home, '.claude', 'skills', 'unrelated-tool-skill'), { recursive: true });
+  await writeFile(join(home, '.claude', 'skills', 'unrelated-tool-skill', 'SKILL.md'), '---\nname: unrelated-tool-skill\n---\n');
+  await mkdir(join(home, '.codex', 'skills'), { recursive: true });
+
+  await evolve('skill', 'install', '--scope', 'project', '--host', 'evolve', '--yes');
+  await evolve('skill', 'link', '--host', 'agy');
+
+  const firstUpdate = await evolve('update');
+  assert.deepEqual(firstUpdate.scopes, ['project']);
+  assert.equal(firstUpdate.mode, 'detected');
+  await assert.rejects(access(join(home, '.claude', 'skills', 'ew-orchestrate')), { code: 'ENOENT' });
+  await assert.rejects(access(join(home, '.codex', 'skills', 'ew-orchestrate')), { code: 'ENOENT' });
+  await access(join(home, '.claude', 'skills', 'unrelated-tool-skill', 'SKILL.md'));
+
+  // 1) Local Evolve learning inside ew-knowledge
+  const knowSkill = join(root, '.evolve', 'skills', 'ew-knowledge', 'SKILL.md');
+  await writeFile(
+    knowSkill,
+    (await readFile(knowSkill, 'utf8')) + '\n<!-- evolve:learning:0123456789abcdef0123 -->\nAlways verify before pruning.\n<!-- /evolve:learning -->\n',
+  );
+  await mkdir(join(root, '.evolve', 'skills', 'ew-knowledge', 'references', 'learnings'), { recursive: true });
+  await writeFile(
+    join(root, '.evolve', 'skills', 'ew-knowledge', 'references', 'learnings', '0123456789abcdef0123.md'),
+    '# Skill learning\n\nAlways verify before pruning.\n',
+  );
+
+  // 2) Higher local semver on ew-impeccable
+  const impSkill = join(root, '.evolve', 'skills', 'ew-impeccable', 'SKILL.md');
+  const impRaw = await readFile(impSkill, 'utf8');
+  await writeFile(impSkill, impRaw.replace(/^version:\s*\S+/m, 'version: 99.0.0') + '\n<!-- evolved-patch -->\n');
+
+  // 3) Custom project Skill + step patch inside .evolve/skills -> synced via `evolve skill sync`
+  await mkdir(join(root, '.evolve', 'skills', 'custom-evolved-skill'), { recursive: true });
+  await writeFile(
+    join(root, '.evolve', 'skills', 'custom-evolved-skill', 'SKILL.md'),
+    '---\nname: custom-evolved-skill\ndescription: Custom project workflow.\nsession-mode: none\nversion: 0.1.0\n---\n# Custom\n',
+  );
+  const execStep = join(root, '.evolve', 'skills', 'ew-orchestrate', 'steps', 'ew-execute', 'SKILL.md');
+  await writeFile(execStep, (await readFile(execStep, 'utf8')) + '\n<!-- evolved-step-note -->\n');
+
+  const synced = await evolve('skill', 'sync', '--scope', 'project');
+  assert.equal(synced.status, 'synced');
+  assert.equal(synced.source_dir, join(root, '.evolve', 'skills'));
+  assert.ok(synced.skills.includes('custom-evolved-skill'));
+  await access(join(root, '.agents', 'skills', 'custom-evolved-skill', 'SKILL.md'));
+
+  // 4) 3-way divergence on project codex target (different baseline sha256 AND different disk content)
+  await evolve('skill', 'install', '--scope', 'project', '--host', 'codex', '--skill', 'ew-knowledge', '--yes');
+  const manifestPath = join(root, '.evolve', 'install-manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  const codexKey = join(root, '.codex', 'skills');
+  manifest.targets[codexKey].skills['ew-knowledge'].sha256 = 'a'.repeat(64);
+  await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  const codexKnow = join(root, '.codex', 'skills', 'ew-knowledge', 'SKILL.md');
+  await writeFile(codexKnow, (await readFile(codexKnow, 'utf8')) + '\n# custom codex tweak\n');
+
+  // Status classifies locally evolved shipped Skills as `locally_modified` and excludes `project_sync` custom Skills from `retired`.
+  const status = await evolve('skill', 'status', '--scope', 'project');
+  const evolveStatus = status.targets.find(item => item.host === 'evolve');
+  assert.equal(evolveStatus.skills.find(item => item.name === 'ew-knowledge').status, 'locally_modified');
+  assert.equal(evolveStatus.skills.find(item => item.name === 'ew-impeccable').status, 'locally_modified');
+  assert.equal(evolveStatus.skills.find(item => item.name === 'ew-orchestrate').status, 'locally_modified');
+  assert.equal(evolveStatus.skills.some(item => item.name === 'custom-evolved-skill' && item.status === 'retired'), false);
+  assert.deepEqual(evolveStatus.synced_skills, ['custom-evolved-skill']);
+  assert.equal(evolveStatus.summary.retired, 0);
+  const codexStatus = status.targets.find(item => item.host === 'codex');
+  assert.equal(codexStatus.skills.find(item => item.name === 'ew-knowledge').status, 'locally_modified');
+
+  // `evolve update` preserves all self-evolved Skills, never prunes `custom-evolved-skill`, and keeps codex 3-way edit.
+  const updated = await evolve('update');
+  assert.ok(updated.skills.preserved.includes('ew-knowledge'));
+  assert.ok(updated.skills.preserved.includes('ew-impeccable'));
+  assert.ok(updated.skills.preserved.includes('ew-orchestrate'));
+  assert.ok(!updated.skills.upgraded.includes('ew-knowledge'));
+  assert.ok(!updated.skills.upgraded.includes('ew-impeccable'));
+  assert.ok(!updated.skills.upgraded.includes('ew-orchestrate'));
+  assert.ok(!updated.skills.pruned.includes('custom-evolved-skill'));
+  assert.ok(updated.warnings?.some(w => w.includes('--force')));
+  await access(join(root, '.evolve', 'skills', 'ew-knowledge', 'references', 'learnings', '0123456789abcdef0123.md'));
+  await access(join(root, '.evolve', 'skills', 'custom-evolved-skill', 'SKILL.md'));
+  await access(join(root, '.agents', 'skills', 'custom-evolved-skill', 'SKILL.md'));
+  assert.match(await readFile(impSkill, 'utf8'), /<!-- evolved-patch -->/);
+  assert.match(await readFile(execStep, 'utf8'), /<!-- evolved-step-note -->/);
+  assert.match(await readFile(codexKnow, 'utf8'), /# custom codex tweak/);
+
+  // Explicit `--force` still overrides when requested.
+  const forced = await evolve('update', '--scope', 'project', '--host', 'codex', '--skill', 'ew-knowledge', '--force');
+  assert.ok(forced.skills.upgraded.includes('ew-knowledge'));
+  assert.doesNotMatch(await readFile(codexKnow, 'utf8'), /# custom codex tweak/);
+});
+
+test('Plugin update preserves mixed instructions, retains full plugin skills on partial update, and protects plugin learnings', async t => {
+  const root = await temp(t);
+  const home = await temp(t);
+  const workflowCli = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    CODEX_HOME: join(home, '.codex'),
+    CLAUDE_CONFIG_DIR: join(home, '.claude'),
+  };
+  const evolve = async (...args) => JSON.parse(
+    (await run(process.execPath, [workflowCli, ...args], { cwd: root, encoding: 'utf8', env })).stdout,
+  );
+
+  // Coexist loose skills + plugins in the same repository (AGENTS.md and CLAUDE.md).
+  await evolve('skill', 'install', '--scope', 'project', '--host', 'evolve', '--yes');
+  await evolve('skill', 'install', '--scope', 'project', '--host', 'claude', '--yes');
+  await evolve('skill', 'install', '--plugin', '--scope', 'project', '--host', 'codex', '--yes');
+  await evolve('skill', 'install', '--plugin', '--scope', 'project', '--host', 'claude', '--yes');
+
+  const afterMixedUpdate = await evolve('update', '--scope', 'project');
+  assert.equal(afterMixedUpdate.status, 'updated');
+  const agentsMd = await readFile(join(root, 'AGENTS.md'), 'utf8');
+  const claudeMd = await readFile(join(root, 'CLAUDE.md'), 'utf8');
+  assert.match(agentsMd, /\.evolve\/skills\//);
+  assert.match(agentsMd, /\.codex\/plugins\/self-evolving-workflow\/skills\//);
+  assert.match(claudeMd, /\.claude\/skills\//);
+  assert.match(claudeMd, /\.claude\/plugins\/self-evolving-workflow\/skills\//);
+  const mixedStatus = await evolve('skill', 'status', '--scope', 'project');
+  assert.equal(mixedStatus.targets.find(item => item.host === 'evolve').instructions_status, 'up_to_date');
+  assert.equal(mixedStatus.targets.find(item => item.host === 'claude').instructions_status, 'up_to_date');
+
+  // Partial update `evolve update ew-impeccable` must NOT strip the other shipped skills out of installed plugins.
+  const partialUpdate = await evolve('update', '--scope', 'project', 'ew-impeccable');
+  assert.equal(partialUpdate.status, 'updated');
+  await access(join(root, '.claude', 'plugins', 'self-evolving-workflow', 'skills', 'ew-orchestrate', 'SKILL.md'));
+  await access(join(root, '.claude', 'plugins', 'self-evolving-workflow', 'skills', 'ew-knowledge', 'SKILL.md'));
+  await access(join(root, '.codex', 'plugins', 'self-evolving-workflow', 'skills', 'ew-orchestrate', 'SKILL.md'));
+
+  // Local learning inside an installed plugin protects it from silent overwrite during `evolve update`.
+  const codexPluginKnow = join(root, '.codex', 'plugins', 'self-evolving-workflow', 'skills', 'ew-knowledge');
+  await mkdir(join(codexPluginKnow, 'references', 'learnings'), { recursive: true });
+  await writeFile(join(codexPluginKnow, 'references', 'learnings', 'plugin-learning.md'), '# Learned inside plugin\n');
+  const pluginStatusBefore = await evolve('skill', 'status', '--plugin', '--scope', 'project', '--host', 'codex');
+  assert.equal(pluginStatusBefore.targets[0].status, 'locally_modified');
+
+  const preservedPluginUpdate = await evolve('update', '--scope', 'project');
+  assert.ok(preservedPluginUpdate.plugins.preserved.includes('project:codex'));
+  await access(join(codexPluginKnow, 'references', 'learnings', 'plugin-learning.md'));
 });

@@ -104,7 +104,7 @@ S_REPORT     → S_GENERALIZE  : report produced, !skip_generalize
 S_REPORT     → S_RECORD      : report produced, skip_generalize
 ```
 
-Discover routes: sibling module with same defensive anti-pattern → S_SCAN (re-scan expanded scope, `cross_phase_loops < max_loops`; after S_REPORT, re-run S_GENERALIZE only on new findings per [shared base](odyssey-base.md) `A_DISCOVER`); newly discovered critical propagation chain → evidence phase=decision, recommend `--mode improve`.
+Discover routes: sibling module with same defensive anti-pattern → increment `cross_phase_loops++` and re-enter `S_SCAN` (expanded read-only scan, updating `outputs/anchors.json` if new anchors are needed, while `cross_phase_loops < max_loops`; propagate through `S_REPORT`, then re-run `S_GENERALIZE` only on new findings per [shared base](odyssey-base.md) `A_DISCOVER`, else log `issue` and advance to `S_RECORD`); newly discovered critical propagation chain → evidence phase=decision, recommend `--mode improve`.
 
 ---
 
@@ -241,14 +241,14 @@ Critical/High findings that propagate to a level-1 sink + cross-module duplicate
 
 ## Knowledge Persistence (§9)
 
-Include verified reusable findings in the Run summary and harvest the completed Session through `evolve skill workflows show ew-knowledge` (`evolve kb harvest session` → `evolve kb propose`).
+Include verified reusable findings in the Run summary and evidence; follow the shared A_RECORD and post-Session candidate governance in `odyssey-base.md`. Do not initiate harvest at Run seal.
 
 | Category | Content | Follow-up |
 |----------|---------|-----------|
-| Failure→Value transformation pattern | transformation signature + trigger + detection pattern + fix template | `evolve kb harvest session` → `evolve kb propose` (`category: coding`) |
-| 异常语义坍缩 (exception semantic collapse) | multi-exception → single-state signature + business consequence + detection | `evolve kb harvest session` → `evolve kb propose` (`category: coding`) |
-| Constraint/default inconsistency | variable + per-location values + unit/meaning conflict + resolution | `evolve kb harvest session` → `evolve kb propose` (`category: arch`) |
-| Critical propagation chain | sink + chain + hiding mechanism + remediation strategy | `evolve kb harvest session` → `evolve kb propose` (`category: debug`) |
+| Failure→Value transformation pattern | transformation signature + trigger + detection pattern + fix template | Post-Session candidate review (`category: coding`) |
+| 异常语义坍缩 (exception semantic collapse) | multi-exception → single-state signature + business consequence + detection | Post-Session candidate review (`category: coding`) |
+| Constraint/default inconsistency | variable + per-location values + unit/meaning conflict + resolution | Post-Session candidate review (`category: arch`) |
+| Critical propagation chain | sink + chain + hiding mechanism + remediation strategy | Post-Session candidate review (`category: debug`) |
 
 ---
 

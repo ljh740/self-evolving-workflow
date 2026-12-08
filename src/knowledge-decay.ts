@@ -1,14 +1,41 @@
 import { createHash } from 'node:crypto';
 
-export type KnowledgeDecayKind = 'constraint' | 'reference' | 'episodic';
+export type KnowledgeDecayKind = 'constraint' | 'reference' | 'episodic' | 'fuzzy';
+
+export type MemoryTier = 'hot' | 'warm' | 'fuzzy' | 'deep';
+
+export interface MemoryTierConfig {
+  warmThreshold: number;
+  foldThreshold: number;
+  promotionCooldownDays: number;
+  hotReadThreshold: number;
+  tierWeights: Record<MemoryTier, number>;
+}
+
+export const DEFAULT_TIER_CONFIG: MemoryTierConfig = {
+  warmThreshold: 0.72,
+  foldThreshold: 0.52,
+  promotionCooldownDays: 14,
+  hotReadThreshold: 2,
+  tierWeights: {
+    hot: 1.0,
+    warm: 0.9,
+    fuzzy: 0.85,
+    deep: 0.75,
+  },
+};
 
 export interface KnowledgeUsageRecord {
   contentHash: string;
   contentChangedAt: string;
   searchHits: number;
   readCount: number;
+  helpfulCount?: number;
+  ineffectiveCount?: number;
+  conflictCount?: number;
   lastHitAt?: string;
   lastReadAt?: string;
+  lastFeedbackAt?: string;
 }
 
 export interface KnowledgeDecayConfig {
@@ -26,6 +53,7 @@ export const DEFAULT_DECAY_CONFIG: KnowledgeDecayConfig = {
     constraint: 180,
     reference: 60,
     episodic: 30,
+    fuzzy: 90,
   },
 };
 
@@ -36,14 +64,17 @@ export function computeUsageContentHash(content: string): string {
 }
 
 /**
- * 计算带下界的渐近时间衰减系数，显式消费次数越多，有效半衰期越长（对数饱和）。
- * factor = floor + (1 - floor) * exp(-ln(2) / effectiveHalfLife * ageDays)
+ * 计算带下界的渐近时间衰减系数，显式消费与正向反馈可延长有效半衰期；
+ * 负向反馈（ineffective / conflict）会抵消阅读续命、加速衰减并直接降权。
  */
 export function computeDecayFactor(
   input: {
     kind: KnowledgeDecayKind;
     contentChangedAt: string | number;
     readCount?: number;
+    helpfulCount?: number;
+    ineffectiveCount?: number;
+    conflictCount?: number;
     nowMs?: number;
   },
   config: KnowledgeDecayConfig = DEFAULT_DECAY_CONFIG,
@@ -51,15 +82,22 @@ export function computeDecayFactor(
   const changedMs = typeof input.contentChangedAt === 'number'
     ? input.contentChangedAt
     : Date.parse(input.contentChangedAt);
-  if (!Number.isFinite(changedMs)) return 1.0;
   const nowMs = input.nowMs ?? Date.now();
-  // 按整天量化年龄，避免同一天内毫秒级写入时间差扰动同分排序或跨接口得分一致性。
-  const ageDays = Math.floor(Math.max(0, nowMs - changedMs) / DAY_MS);
   const baseHalfLife = config.halfLives[input.kind] ?? 60;
   const reads = Math.max(0, input.readCount ?? 0);
-  const effectiveHalfLife = baseHalfLife * (1 + config.readRejuvenationAlpha * Math.log1p(reads));
+  const helpful = Math.max(0, input.helpfulCount ?? 0);
+  const ineffective = Math.max(0, input.ineffectiveCount ?? 0);
+  const conflicts = Math.max(0, input.conflictCount ?? 0);
+  const effectiveReads = Math.max(0, reads + helpful - 2 * ineffective - 3 * conflicts);
+  const decayAccel = 1 + 0.75 * ineffective + 1.5 * conflicts;
+  const feedbackMultiplier = 1 / (1 + 0.6 * ineffective + 1.2 * conflicts);
+  if (!Number.isFinite(changedMs)) return feedbackMultiplier;
+  // 按整天量化年龄，避免同一天内毫秒级写入时间差扰动同分排序或跨接口得分一致性。
+  const ageDays = Math.floor(Math.max(0, nowMs - changedMs) / DAY_MS);
+  const effectiveHalfLife = (baseHalfLife * (1 + config.readRejuvenationAlpha * Math.log1p(effectiveReads))) / decayAccel;
   const lambda = Math.LN2 / effectiveHalfLife;
-  return config.floor + (1 - config.floor) * Math.exp(-lambda * ageDays);
+  const timeFactor = config.floor + (1 - config.floor) * Math.exp(-lambda * ageDays);
+  return timeFactor * feedbackMultiplier;
 }
 
 export function isStaleDecayFactor(
@@ -67,6 +105,51 @@ export function isStaleDecayFactor(
   config: KnowledgeDecayConfig = DEFAULT_DECAY_CONFIG,
 ): boolean {
   return factor < config.warningThreshold;
+}
+
+export function isTierCooldownActive(cooldownUntil: string | undefined, nowMs = Date.now()): boolean {
+  if (!cooldownUntil) return false;
+  const untilMs = Date.parse(cooldownUntil);
+  return Number.isFinite(untilMs) && untilMs > nowMs;
+}
+
+export function computeTierCooldownUntil(
+  nowMs = Date.now(),
+  days = DEFAULT_TIER_CONFIG.promotionCooldownDays,
+): string {
+  return new Date(nowMs + Math.max(0, days) * DAY_MS).toISOString();
+}
+
+export function computeTierWeight(
+  tier: MemoryTier,
+  config: MemoryTierConfig = DEFAULT_TIER_CONFIG,
+): number {
+  return config.tierWeights[tier] ?? 1;
+}
+
+export type AtomicTierAction = 'keep' | 'demote_warm' | 'fold_candidate';
+
+/**
+ * 评估原子记忆在当前时刻的降温/折叠动作；置顶（priority === -1）与冷却期内的记忆不被折叠。
+ */
+export function evaluateAtomicTierAction(
+  input: {
+    tier: MemoryTier;
+    priority: number;
+    freshness: number;
+    cooldownUntil?: string;
+    hasConflict?: boolean;
+    nowMs?: number;
+    forceFold?: boolean;
+  },
+  config: MemoryTierConfig = DEFAULT_TIER_CONFIG,
+): AtomicTierAction {
+  if (input.priority === -1 || input.tier === 'fuzzy' || input.tier === 'deep') return 'keep';
+  if (input.hasConflict) return 'keep';
+  if (isTierCooldownActive(input.cooldownUntil, input.nowMs)) return 'keep';
+  if (input.forceFold || input.freshness < config.foldThreshold) return 'fold_candidate';
+  if (input.tier === 'hot' && input.freshness < config.warmThreshold) return 'demote_warm';
+  return 'keep';
 }
 
 /**
@@ -82,10 +165,11 @@ export function applyBoundedExploration<T>(
     getScore: (item: T) => number;
     searchHits: ReadonlyMap<string, number>;
     minRelevanceRatio?: number;
+    isEligible?: (item: T) => boolean;
   },
 ): T[] {
   const list = [...items];
-  const { limit, page = 1, getId, getScore, searchHits, minRelevanceRatio = 0.35 } = options;
+  const { limit, page = 1, getId, getScore, searchHits, minRelevanceRatio = 0.35, isEligible } = options;
   if (page !== 1 || limit < 4 || list.length <= limit || searchHits.size === 0) {
     return list;
   }
@@ -101,6 +185,7 @@ export function applyBoundedExploration<T>(
 
   for (let index = limit; index < list.length; index++) {
     const candidate = list[index];
+    if (isEligible && !isEligible(candidate)) continue;
     const id = getId(candidate);
     if (!searchHits.has(id)) continue;
     const score = getScore(candidate);

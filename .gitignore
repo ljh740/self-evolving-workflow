@@ -3,10 +3,12 @@
 /dist/
 /.evolve/
 /.agent-memory/
-/.codegraph/
+/.codegraph*/
 /.workflow/
 /.agents/hooks.json
 /.claude/settings.local.json
 /.codex/hooks.json
 /.maestroignore
 *.tgz
+__pycache__/
+*.py[cod]

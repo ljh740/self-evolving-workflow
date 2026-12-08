@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
-import { InputError, requireText } from './common.js';
+import { InputError, RM_RETRY_OPTIONS, requireText } from './common.js';
 import {
   draftSkillAddition, draftSkillRetirement, learningDocument, learningIndex,
   type SkillAddition, type SkillRetirement,
@@ -127,12 +127,14 @@ function loadDraft(root: string, data: unknown) {
 
 function packagePathForSkill(root: string, skillId: string, requested?: unknown): string {
   if (!/^[a-z0-9][a-z0-9-]*$/i.test(skillId)) throw new InputError('Invalid Skill ID for package design');
-  if (typeof requested === 'string' && projectSkillRoots.some(skillRoot => requested === `${skillRoot}/${skillId}`)) {
+  if (typeof requested === 'string' && projectSkillRoots.some(skillRoot =>
+    requested === `${skillRoot}/${skillId}` || requested === `${skillRoot}/ew-orchestrate/steps/${skillId}`)) {
     return requested;
   }
   for (const skillRoot of projectSkillRoots) {
-    const candidate = `${skillRoot}/${skillId}`;
-    if (existsSync(resolve(root, candidate, 'SKILL.md'))) return candidate;
+    for (const candidate of [`${skillRoot}/${skillId}`, `${skillRoot}/ew-orchestrate/steps/${skillId}`]) {
+      if (existsSync(resolve(root, candidate, 'SKILL.md'))) return candidate;
+    }
   }
   const existingRoot = projectSkillRoots.find(skillRoot => existsSync(resolve(root, skillRoot)));
   return `${existingRoot ?? 'skills'}/${skillId}`;
@@ -235,6 +237,8 @@ function runnerTimeout() {
   return value;
 }
 
+type BlobCache = Map<string, { bytes: Buffer; sha256: string }>;
+
 /** 执行一次 runner，并校验其加载的 Skill 字节与候选提交一致。 */
 function runOnce(
   worktree: string,
@@ -244,6 +248,7 @@ function runOnce(
   packagePath: string,
   entry: string,
   requireEntry: boolean,
+  blobCache?: BlobCache,
 ): Observation {
   const output = execFileSync(process.execPath, [runner], {
     cwd: worktree,
@@ -261,8 +266,23 @@ function runOnce(
     const item = record(value);
     const path = repoPath(worktree, requireText(item.path, 'loaded file'));
     if (!path.startsWith(`${packagePath}/`)) throw new InputError(`Replay loaded a file outside the selected Skill: ${path}`);
-    const expected = sha256(git(worktree, ['show', `${commit}:${path}`]));
-    if (expected !== item.sha256) throw new InputError(`Replay loaded different Skill bytes: ${path}`);
+    const cacheKey = `${commit}:${path}`;
+    let cached = blobCache?.get(cacheKey);
+    if (!cached) {
+      const blobBytes = git(worktree, ['show', cacheKey]);
+      cached = { bytes: blobBytes, sha256: sha256(blobBytes) };
+      blobCache?.set(cacheKey, cached);
+    }
+    const { bytes: blobBytes, sha256: expected } = cached;
+    if (expected !== item.sha256) {
+      // 兼容 Windows core.autocrlf=true 检出工作树产生的 CRLF 与 Git LF blob 的字节差异。
+      const worktreeFile = join(worktree, path);
+      const diskBytes = existsSync(worktreeFile) ? readFileSync(worktreeFile) : undefined;
+      const normalize = (buf: Buffer) => buf.toString('utf8').replace(/\r\n/g, '\n');
+      if (!diskBytes || sha256(diskBytes) !== item.sha256 || normalize(diskBytes) !== normalize(blobBytes)) {
+        throw new InputError(`Replay loaded different Skill bytes: ${path}`);
+      }
+    }
     return { path, sha256: expected };
   });
   if (requireEntry && !loaded.some(item => item.path === entry)) {
@@ -425,15 +445,19 @@ function withReplayTrees<T>(root: string, base: string, build: (index: string) =
     const cleanup = [
       ...(newAdded ? [() => git(root, ['worktree', 'remove', '--force', newTree])] : []),
       ...(oldAdded ? [() => git(root, ['worktree', 'remove', '--force', oldTree])] : []),
-      () => rmSync(index, { force: true }),
-      () => rmdirSync(scratch),
+      () => rmSync(index, { force: true, ...RM_RETRY_OPTIONS }),
+      () => rmSync(scratch, { recursive: true, force: true, ...RM_RETRY_OPTIONS }),
     ];
     const errors: string[] = [];
     for (const remove of cleanup) {
       try { remove(); } catch (error) { errors.push(String(error)); }
     }
     if (errors.length) {
-      throw new Error([...(failure ? [String(failure)] : []), ...errors].join('\n'), { cause: failure });
+      if (failure !== undefined) {
+        console.warn(`[skill-replay] Cleanup warning after replay failure: ${errors.join('; ')}`);
+      } else {
+        throw new Error(errors.join('\n'));
+      }
     }
   }
 }
@@ -465,10 +489,11 @@ export function replaySkillAddition(root: string, data: unknown, options: { runn
   if (draft.operation !== 'retire' && draft.priority === 'low') expectedReads.push(`${packagePath}/${learningIndex}`);
   const message = candidateMessage(entryPath, draft.operation, draft.id, draft.sources);
   return withReplayTrees(root, base, index => writeCandidate(root, base, changes, message, index), ({ oldTree, newTree, candidate }) => {
+    const blobCache: BlobCache = new Map();
     const observations = scenarios.map(scenario => {
       const payload = { id: scenario.id, input: scenario.input, entry: entryPath, commit: base };
-      const baseline = observe(scenario, () => runOnce(oldTree, base, runner, payload, packagePath, entryPath, true));
-      const proposed = observe(scenario, () => runOnce(newTree, candidate, runner, { ...payload, commit: candidate }, packagePath, entryPath, true));
+      const baseline = observe(scenario, () => runOnce(oldTree, base, runner, payload, packagePath, entryPath, true, blobCache));
+      const proposed = observe(scenario, () => runOnce(newTree, candidate, runner, { ...payload, commit: candidate }, packagePath, entryPath, true, blobCache));
       const missing = scenario.baseline ? [] : expectedReads.filter(path => !proposed.loaded.some(item => item.path === path));
       if (baseline.passed !== scenario.baseline || !proposed.passed || missing.length) {
         throw replayFailure('Skill replay failed', scenario, baseline, proposed, missing);
@@ -503,10 +528,11 @@ export function replaySkillPackage(root: string, data: unknown, options: { runne
   const draftId = sha256(JSON.stringify([...files])).slice(0, 20);
   const message = candidateMessage(entryPath, 'package', draftId, sources);
   return withReplayTrees(root, base, index => writeCandidate(root, base, files, message, index), ({ oldTree, newTree, candidate }) => {
+    const blobCache: BlobCache = new Map();
     const observations = scenarios.map(scenario => {
       const payload = { id: scenario.id, input: scenario.input, entry: entryPath, package_path: packagePath, commit: base, mode: 'package' };
-      const baseline = observe(scenario, () => runOnce(oldTree, base, runner, payload, packagePath, entryPath, entryExists));
-      const proposed = observe(scenario, () => runOnce(newTree, candidate, runner, { ...payload, commit: candidate }, packagePath, entryPath, true));
+      const baseline = observe(scenario, () => runOnce(oldTree, base, runner, payload, packagePath, entryPath, entryExists, blobCache));
+      const proposed = observe(scenario, () => runOnce(newTree, candidate, runner, { ...payload, commit: candidate }, packagePath, entryPath, true, blobCache));
       if (baseline.passed !== scenario.baseline || !proposed.passed) {
         throw replayFailure('Skill package replay failed', scenario, baseline, proposed);
       }
@@ -522,14 +548,16 @@ export function replaySkillPackage(root: string, data: unknown, options: { runne
 }
 
 export function changeSkillVersion(root: string, id: string, rollback = false) {
-  root = repoRoot(root);
-  const content = readFileSync(receiptPath(root, id), 'utf8');
+  if (!/^[a-f0-9]{64}$/.test(id)) throw new InputError('Expected an exact Skill replay receipt ID');
+  const [topLevel, gitDir, head] = gitText(root, ['rev-parse', '--show-toplevel', '--absolute-git-dir', 'HEAD']).split(/\r?\n/);
+  if (!topLevel || !gitDir || !head) throw new InputError('Unexpected Git repository state for Skill version change');
+  root = realpathSync(topLevel);
+  const content = readFileSync(join(gitDir, 'evolve-replay', id + '.json'), 'utf8');
   if (sha256(content) !== id) throw new InputError('Skill replay receipt changed');
   const receipt = JSON.parse(content) as ReplayReceipt;
   if (gitText(root, ['rev-parse', '--verify', 'refs/evolve/replays/' + id]) !== receipt.candidate) {
     throw new InputError('Skill candidate no longer matches its replay receipt');
   }
-  const head = gitText(root, ['rev-parse', 'HEAD']);
   const changedFiles = gitText(root, ['diff', '--name-only', receipt.base, receipt.candidate]).split(/\r?\n/);
   if (!changedFiles.length || changedFiles.some(path => !receipt.files.includes(path)) ||
       gitText(root, ['rev-list', '--parents', '-n', '1', receipt.candidate]) !== `${receipt.candidate} ${receipt.base}`) {

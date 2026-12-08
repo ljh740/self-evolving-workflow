@@ -15,6 +15,7 @@ export {
 export {
   AGENT_MEMORY_PROMPT_VERSION,
   buildCloseoutHarvestPrompt,
+  buildFuzzyConsolidatePrompt,
   buildSessionSignalPrompt,
   buildWikiMergePrompt,
   buildWikiRelationPrompt,
@@ -40,7 +41,36 @@ export {
   type SkillDesignTask,
 } from './skill-design.js';
 export type { WikiIngestOptions } from './wiki-ingest.js';
-export { MemoryStore, type MemoryInput, type MemoryRecord, type MemorySearchOptions, type MemoryStoreOptions, type ConversationMessage, type MemorySource } from './memory.js';
+export {
+  MemoryStore,
+  type MemoryClusterRecord,
+  type MemoryFuzzyMemberRecord,
+  type MemoryFuzzyMemberState,
+  type MemoryInput,
+  type MemoryLifecycleStatus,
+  type MemoryRecord,
+  type MemoryRecordKind,
+  type MemorySearchOptions,
+  type MemoryStoreOptions,
+  type MemorySynthesisMode,
+  type MemoryTier,
+  type MemoryTierPromotionEvent,
+  type MemoryTopicSummary,
+  type ConversationMessage,
+  type MemorySource,
+} from './memory.js';
+export {
+  classifyMemoryDynamic,
+  consolidateMemories,
+  maybeAutoConsolidate,
+  renderConsolidateCompact,
+  type AutoConsolidateOptions,
+  type AutoConsolidateResult,
+  type ConsolidateMemoriesOptions,
+  type ConsolidateMemoriesReport,
+  type ConsolidatedFuzzyAction,
+  type ConsolidationMode,
+} from './memory-consolidate.js';
 export {
   context,
   prioritizeMemoryHits,
@@ -51,7 +81,7 @@ export {
   type SearchOptions,
   type SearchResults,
 } from './search.js';
-export { createSearchServer } from './http.js';
+export { createPanelServer, createSearchServer } from './http.js';
 export {
   KNOWLEDGE_READS_VERSION,
   KnowledgeReads,
@@ -69,14 +99,21 @@ export {
 } from './knowledge-reads.js';
 export {
   DEFAULT_DECAY_CONFIG,
+  DEFAULT_TIER_CONFIG,
   applyBoundedExploration,
   computeDecayFactor,
+  computeTierCooldownUntil,
+  computeTierWeight,
   computeUsageConcentration,
   computeUsageContentHash,
+  evaluateAtomicTierAction,
   isStaleDecayFactor,
+  isTierCooldownActive,
+  type AtomicTierAction,
   type KnowledgeDecayConfig,
   type KnowledgeDecayKind,
   type KnowledgeUsageRecord,
+  type MemoryTierConfig,
   type UsageConcentration,
 } from './knowledge-decay.js';
 export {
@@ -99,5 +136,56 @@ export {
   type KnowledgeLintReport,
   type LintSeverity,
 } from './knowledge-lint.js';
-export { InputError, NotFoundError } from './common.js';
+export {
+  computeKnowledgeAnalytics,
+  getKnowledgeLineage,
+  listConflicts,
+  listLineageEdges,
+  readItemTelemetryMap,
+  readSyncStateMap,
+  recordLineageEdge,
+  recordQueryAndHits,
+  recordUsageEvent,
+  renderKbAnalyticsCompact,
+  resolveConflictById,
+  resolveConflictsForTargets,
+  syncLintConflicts,
+  telemetryDbPath,
+  upsertConflict,
+  upsertSyncState,
+  type ConflictRecord,
+  type ConflictStatus,
+  type ExportSyncStateRecord,
+  type ItemTelemetrySummary,
+  type KnowledgeAnalyticsReport,
+  type LineageRecord,
+  type LineageRelation,
+} from './knowledge-telemetry.js';
+export {
+  KNOWLEDGE_EXPORT_IR_VERSION,
+  KNOWLEDGE_EXPORT_REPORT_VERSION,
+  buildKnowledgeExportBundle,
+  discoverExporterAdapters,
+  jsonExporterAdapter,
+  markdownExporterAdapter,
+  markdownToNotionBlocks,
+  notionExporterAdapter,
+  runKnowledgeExport,
+  type ExportEntryAction,
+  type ExportKnowledgeEntry,
+  type ExportKnowledgeUsage,
+  type ExportRunReport,
+  type KnowledgeExportBundle,
+  type KnowledgeExportContext,
+  type KnowledgeExporterAdapter,
+} from './knowledge-export.js';
+export { InputError, NotFoundError, writeJsonAtomic, writeTextAtomic } from './common.js';
+export {
+  listAgentHistory, searchAgentHistory, showAgentHistory,
+  type HistoryEntry, type HistoryEntryKind, type HistoryEntryRole, type HistorySearchHit, type HistorySessionSummary,
+} from './memory-history.js';
+export {
+  collectHistorySignals, historySignalsDbPath, queryCollectedSignals, readHistoryCursorMap,
+  type CollectedSignalRecord, type HistoryCursorRecord, type SignalSourceKind,
+} from './history-signals.js';
 export type { LlmClient, ChatParams } from './upstream/llm.js';

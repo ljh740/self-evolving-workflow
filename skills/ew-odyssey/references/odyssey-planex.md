@@ -17,7 +17,7 @@ FIX↔VERIFY loop until all criteria pass. Back-half: `S_GENERALIZE → S_DISCOV
 ## Boundary
 
 **In scope:** Single requirement delivery loop — requirement parsing → all acceptance criteria passing + generalization.
-**Out of scope:** Multi-requirement orchestration → `/ew-orchestrate "<multi-requirement intent>"` | Deep debugging → `--mode debug` | Code review → `--mode review` | UI optimization → `--mode ui`
+**Out of scope:** Pre-build stack/topology spikes or greenfield UI visual prototyping → `ew-prototype` (`arch` or `frontend` track, run before `planex`) | Multi-requirement orchestration → `/ew-orchestrate "<multi-requirement intent>"` | Deep debugging → `--mode debug` | Code review → `--mode review` | UI optimization → `--mode ui`
 
 ---
 
@@ -95,7 +95,7 @@ S_FIX     → S_VERIFY     : fix implemented (loop)
 
 **GATE: criteria-defined** — ≥1 criterion in `acceptance_criteria[]`, each with a testable `criterion` and assigned `verify_method` (test|grep|cli-review|manual); confirmed by user or auto-derived with deferred confirmation under `-y`; G1 marked.
 
-**A_PLAN** — (1) Decompose requirement into ordered tasks mapped to acceptance criteria. (2) CLI-assisted planning (optional; normalize CLI target to `codex|agy|claude` or skip with `W006` if none available):
+**A_PLAN** — (1) Honor settled prototype artifacts (`architecture-decision.json`, `docs/adr/ADR-*.md`, `DESIGN.md`, `design-ref/MASTER.md`, `.impeccable/design.json`) if already committed by `ew-prototype`; if the requirement introduces an unsettled stack/topology choice or greenfield UI direction requiring empirical prototyping before coding, recommend running `ew-prototype` (`arch`/`frontend`) first or log a `phase=decision` escalation rather than guessing ad-hoc. (2) Decompose requirement into ordered tasks mapped to acceptance criteria (inject `DESIGN.md`/`design-ref/MASTER.md` refs into UI tasks). (3) CLI-assisted planning (optional; normalize CLI target to `codex|agy|claude` or skip with `W006` if none available):
 ```bash
 evolve agent exec "PURPOSE: Create implementation plan for: {requirement}
 TASK: Decompose into subtasks | Map to acceptance criteria | Identify dependencies
@@ -217,14 +217,14 @@ Max iterations (default 3; at most 1 bounded `+2` extension in Normal mode) prev
 
 ## Knowledge Persistence (§8)
 
-Include verified reusable findings in the Run summary and harvest the completed Session through `evolve skill workflows show ew-knowledge` (`evolve kb harvest session` → `evolve kb propose`).
+Include verified reusable findings in the Run summary and evidence; follow the shared A_RECORD and post-Session candidate governance in `odyssey-base.md`. Do not initiate harvest at Run seal.
 
 | Category | Content | Follow-up |
 |----------|---------|-----------|
-| Multi-round fix cycle pattern | Problem scenario + fix iteration + final approach | `evolve kb harvest session` → `evolve kb propose` (`category: debug`) |
-| Reusable implementation pattern | Pattern + applicable scope + code template | `evolve kb harvest session` → `evolve kb propose` (`category: coding`) |
-| Acceptance criteria template | Standard template + verify_method suggestion | `evolve kb harvest session` → `evolve kb propose` (`category: review`) |
-| Generalization pattern | Signature + risk + fix template | `evolve kb harvest session` → `evolve kb propose` (`category: coding`) |
+| Multi-round fix cycle pattern | Problem scenario + fix iteration + final approach | Post-Session candidate review (`category: debug`) |
+| Reusable implementation pattern | Pattern + applicable scope + code template | Post-Session candidate review (`category: coding`) |
+| Acceptance criteria template | Standard template + verify_method suggestion | Post-Session candidate review (`category: review`) |
+| Generalization pattern | Signature + risk + fix template | Post-Session candidate review (`category: coding`) |
 
 ---
 
@@ -293,4 +293,4 @@ Shared `E000–E004` and `W008` errors are defined in [SKILL.md](../SKILL.md) (i
 
 ---
 
-See [shared base](odyssey-base.md) for generic follow-up routing (`Next Step Routing`). Related transitions: `/ew-odyssey <finding> --mode debug` (root cause), `/ew-odyssey <changed-files> --mode review` (formal review), `/ew-odyssey <component> --mode ui` (UI fixes).
+See [shared base](odyssey-base.md) for generic follow-up routing (`Next Step Routing`). Related transitions: `ew-prototype` (`arch`/`frontend` before unsettled builds), `/ew-odyssey <finding> --mode debug` (root cause), `/ew-odyssey <changed-files> --mode review` (formal review), `/ew-odyssey <component> --mode ui` (UI fixes).

@@ -115,7 +115,7 @@ for tier in [critical, high, medium, low].filter(>= threshold):
   re-review modified area (new findings → append, continue; max 2 per tier)
   tier done → auto-commit
 ```
-Normal: structured prompt per tier | `-y`: auto-proceed fixing all actionable findings within `fix_threshold` (record human tier-confirmation as `deferred`). Cumulative `fix_rounds` across both `A_FIX` retry rounds and `S_CONFIRM → S_FIX` (`needs_rework`) rework loops is capped at **MANDATORY hard limit: `max_fix_rounds = 5`**. Unchanged 2 rounds → classify each individually (`issue` / `decision`). After `fix_rounds >= max_fix_rounds` with `remaining_actionable > 0` → escalate per [shared base](odyssey-base.md) `<fix_loop_cap>` (Normal: structured prompt for 1 bounded `+2` extension or classify remaining as `deferred`/`issue` → `S_RECORD`; `-y`: classify remaining as `deferred`/`issue` as `ESCALATED` → `S_RECORD`). **No partial-tier advancement** — a tier is complete only when every finding is fixed or individually classified. Blanket "pre-existing" forbidden. Commit per tier: `"odyssey-review({slug}): FIX-{tier} — {N} items fixed"`.
+Normal: structured prompt per tier | `-y`: auto-proceed fixing all actionable findings within `fix_threshold` (record human tier-confirmation as `deferred`). Cumulative `fix_rounds` across both `A_FIX` retry rounds and `S_CONFIRM → S_FIX` (`needs_rework`) rework loops is capped at **MANDATORY hard limit: `max_fix_rounds = 5`**. Unchanged 2 rounds → classify each individually (`issue` / `decision`). After `fix_rounds >= max_fix_rounds` with `remaining_actionable > 0` → escalate per [shared base](odyssey-base.md) `<fix_loop_cap>` (Normal: structured prompt for 1 bounded `+2` extension or defer remaining as `deferred`/`issue` with `PARTIAL` → mark `G3` `failed`/`skipped` and advance to `S_RECORD`; `-y`: classify remaining as `deferred`/`issue` as `ESCALATED` → `S_RECORD`). **No partial-tier advancement** — a tier is complete only when every finding is fixed or individually classified. Blanket "pre-existing" forbidden. Commit per tier: `"odyssey-review({slug}): FIX-{tier} — {N} items fixed"`.
 
 ### A_CONFIRM
 
@@ -138,14 +138,14 @@ Review findings with severity >= medium.
 
 ## Knowledge Persistence (§8)
 
-Include verified reusable findings in the Run summary and harvest the completed Session through `evolve skill workflows show ew-knowledge` (`evolve kb harvest session` → `evolve kb propose`).
+Include verified reusable findings in the Run summary and evidence; follow the shared A_RECORD and post-Session candidate governance in `odyssey-base.md`. Do not initiate harvest at Run seal.
 
 | Category | Content | Follow-up |
 |----------|---------|-----------|
-| Cross-dimension recurring pattern | Pattern + affected dimensions + coding standard | `evolve kb harvest session` → `evolve kb propose` (`category: review`) |
-| Security finding | Vulnerability type + triggers + fix approach | `evolve kb harvest session` → `evolve kb propose` (`category: debug`) |
-| Architecture violation pattern | Violation + correct boundary + verification | `evolve kb harvest session` → `evolve kb propose` (`category: arch`) |
-| Reusable generalization pattern | Signature + risk + fix template + scope | `evolve kb harvest session` → `evolve kb propose` (`category: coding`) |
+| Cross-dimension recurring pattern | Pattern + affected dimensions + coding standard | Post-Session candidate review (`category: review`) |
+| Security finding | Vulnerability type + triggers + fix approach | Post-Session candidate review (`category: debug`) |
+| Architecture violation pattern | Violation + correct boundary + verification | Post-Session candidate review (`category: arch`) |
+| Reusable generalization pattern | Signature + risk + fix template + scope | Post-Session candidate review (`category: coding`) |
 
 ---
 
