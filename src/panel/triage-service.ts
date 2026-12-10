@@ -23,6 +23,7 @@ import {
 import {
   readMemoryHookJobs,
   retryMemoryHookJobs,
+  startMemoryHookWorker,
 } from '../memory-hook-jobs.js';
 import {
   acknowledgeReminders,
@@ -30,6 +31,7 @@ import {
   readReminders,
 } from '../memory-reminders.js';
 import { discoverHostTranscripts } from '../memory-history.js';
+import { matchesCloseoutStateFilter, type CloseoutJobStateFilter } from '../native-closeout.js';
 import { nativeCloseoutProject, readEvolveSessions, readNativeCloseoutJobs } from '../runtime/session-queries.js';
 import { closeoutDbPath, listWikiChanges } from '../wiki-change.js';
 import type { PanelContextManager } from './context.js';
@@ -148,7 +150,10 @@ export class PanelTriageService {
         .filter(s => s.status === 'idle' || s.status === 'running')
         .length;
       const hostSessions = (await discoverHostTranscripts(ctx.root).catch(() => [])).length;
-      const lint = lintKnowledge({ root: ctx.root, scope: scopeInput, layers });
+      const scopedLayers = scopeInput === 'local'
+        ? layers
+        : layers.filter(layer => layer.scope === scopeInput);
+      const lint = lintKnowledge({ root: ctx.root, scope: scopeInput, layers: scopedLayers });
 
       return {
         schema_version: 'evolve-panel-overview/1.0',
@@ -162,6 +167,12 @@ export class PanelTriageService {
           constraints: constraintsCount,
           references: referencesCount,
           episodic: episodicCount,
+          episodicByTier: {
+            hot: lint.summary.episodic_hot,
+            warm: lint.summary.episodic_warm,
+            fuzzy: lint.summary.episodic_fuzzy,
+            deep: lint.summary.episodic_deep,
+          },
           pendingChanges,
           openConflicts,
           openReminders,
@@ -185,16 +196,18 @@ export class PanelTriageService {
     }
   }
 
-  getTriage(workspace?: string): PanelTriageDto {
+  getTriage(workspace?: string, options?: { closeoutState?: CloseoutJobStateFilter }): PanelTriageDto {
     const ctx = this.manager.openKnowledge({ root: workspace, writable: false, scope: 'local' });
     try {
       const pendingChanges = listWikiChanges(ctx.projectWiki)
         .filter(change => change.state === 'pending')
         .map(mapWikiChange);
+      const closeoutJobs = readNativeCloseoutJobs(ctx.root)
+        .filter(job => matchesCloseoutStateFilter(job, options?.closeoutState));
       return {
         reminders: readReminders(ctx.root, false),
         unharvested: findUnharvestedSessions(ctx.root),
-        closeoutJobs: readNativeCloseoutJobs(ctx.root),
+        closeoutJobs,
         hookJobs: readMemoryHookJobs(ctx.root),
         pendingChanges,
         conflicts: listConflicts(ctx.root, { status: 'unresolved', limit: 200 }),
@@ -213,6 +226,9 @@ export class PanelTriageService {
   async retryHookJobs(id?: string, workspace?: string) {
     const root = this.manager.resolveWorkspace(workspace);
     const retried = await retryMemoryHookJobs(root, id);
+    if (retried > 0) {
+      await startMemoryHookWorker(root);
+    }
     return { retried };
   }
 
