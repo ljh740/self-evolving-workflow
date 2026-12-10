@@ -133,6 +133,34 @@ evolve skill workflows show ew-impeccable
 通过 `evolve code backend` 可查看实际来源、版本和入口；配置无效会明确报错，
 不会悄悄改用默认版本。一个进程加载 SDK 后不能切换路径，须重启进程。
 
+独立组件不自动进入宿主索引。核实当前依赖声明与任务环境后，可在宿主本机
+`.evolve/config.json` 的 `components` 中登记入口：
+
+```json
+{
+  "components": {
+    "Camera": {
+      "root": "../Camera",
+      "context": "App-local-Debug",
+      "guards": [
+        { "path": "App/Podfile.lock", "sha256": "<锁定文件的 SHA-256，64 位小写十六进制>" },
+        { "path": "App/Podfile", "sha256": "<声明文件的 SHA-256，64 位小写十六进制>" }
+      ]
+    }
+  }
+}
+```
+
+`guards` 应包含实际锁定依赖的文件（如 Podfile.lock），并覆盖声明文件及其引用配置；指纹只证明
+核验材料未变化，不负责解析依赖或判断任务环境。不得自动重算指纹来绕过重新核验。
+`evolve code roots` 列出入口与当前可用性；宿主 `search` 的 JSON 也会提示入口。
+使用 `--component Camera --component-context App-local-Debug` 显式选择后，
+`search`、`code` 与 `kb get/search/list` 均在组件根目录执行，使用该组件自己的 SDK 配置、
+索引与项目知识；不会合并宿主知识或递归遍历依赖。JSON 附带 `component_root`，
+compact 输出通过 stderr 标明根目录。可用相同参数执行 `code build/sync`；
+组件的业务规则仍须先读，组件本身的本地配置与索引无需提交 Git。
+不同仓库的 `--reads` 回执分别保存，后续 `kb get`、图查询沿用相同组件参数。
+
 本 fork 可在忽略的 `ref/codegraph/` 下复现 Apple/Swift/Objective-C 适配：
 
 ```sh

@@ -1,3 +1,4 @@
+import { componentRoutes, resolveComponentRoute } from './component-routing.js';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -34,17 +35,47 @@ export async function runKnowledgeCli(argv: string[], invocation: 'evolve' = 'ev
   if (format !== 'json' && format !== 'compact') throw new InputError('format must be json or compact');
   if (values.json && values.format === 'compact') throw new InputError('Use either --json or --format compact, not both');
   const verbose = Boolean(values.verbose);
+  let routedRoot: string | undefined;
+  let routes: ReturnType<typeof componentRoutes> = [];
   const print = (result: unknown, pretty = verbose): void => {
-    process.stdout.write(JSON.stringify(result, null, pretty ? 2 : 0) + '\n');
+    const annotate = (item: unknown) => routedRoot && item && typeof item === 'object'
+      ? { ...item, component_root: routedRoot } : item;
+    const output = Array.isArray(result) ? result.map(annotate) : annotate(result);
+    if (command === 'search' && !routedRoot && routes.length && output && typeof output === 'object' && !Array.isArray(output)) {
+      Object.assign(output, { available_components: routes });
+    }
+    process.stdout.write(JSON.stringify(output, null, pretty ? 2 : 0) + '\n');
   };
 
   const isHookCommand = command === 'kb' && ['codex-hook', 'host-hook', 'session-start-hook'].includes(action ?? '');
   const hookInput: unknown = isHookCommand ? await readMemoryHookInput() : undefined;
   const rawRoot = values['root-b64'] !== undefined
     ? Buffer.from(values['root-b64'], 'base64url').toString('utf8') : values.root ?? '.';
-  const root = isHookCommand ? resolveHookRoot(rawRoot, hookInput) : resolve(rawRoot);
+  let root = isHookCommand ? resolveHookRoot(rawRoot, hookInput) : resolve(rawRoot);
   if (!root) return print(action === 'host-hook' && values.host === 'agy' ? { decision: 'stop' } : {});
 
+  if (command === 'code' && action === 'roots') {
+    if (values.component || values['component-context']) throw new InputError('code roots lists the host routes; omit --component');
+    return print({ root, components: componentRoutes(root) });
+  }
+  if (values['component-context'] && !values.component) throw new InputError('--component-context requires --component');
+  if (values.component) {
+    const allowed = command === 'search' || command === 'code' ||
+      (command === 'kb' && ['get', 'search', 'list'].includes(action ?? ''));
+    if (!allowed || values.scope === 'global' || values.global || values.db || values['wiki-root']) {
+      throw new InputError('--component supports project search, code and kb get/search/list without storage overrides');
+    }
+    root = resolveComponentRoute(root, values.component, values['component-context']);
+    routedRoot = root;
+    process.stderr.write(`[evolve:component] ${values.component} -> ${root} (${values['component-context']})\n`);
+  }
+
+  if (command === 'search' && !routedRoot) {
+    routes = componentRoutes(root);
+    if (format === 'compact' && routes.length) {
+      process.stderr.write('[evolve:component] Configured routes available; run evolve code roots before selecting a component\n');
+    }
+  }
   const globalRoot = evolveDir(homedir());
   const explicitIsolation = values.db !== undefined || values['wiki-root'] !== undefined;
   const scope = (values.scope ?? (values.global ? 'global' : (values['no-global'] || explicitIsolation) ? 'project' : 'local')) as KnowledgeScope;

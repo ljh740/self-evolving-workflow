@@ -54,6 +54,7 @@ export function knowledgeHelp(invocation: 'evolve' = 'evolve') {
   kb harvest session|conversation|skill|receipt|scan <id>
                                            Extract review candidates (--project)
   kb candidates show|route|publish <id>     Inspect, route or publish reviewed candidates
+  code roots                               List explicit component routes and evidence validity
   code backend                             Show the selected CodeGraph SDK and version
   code build|sync                          Build or update the project code graph
   code search <query>                      Find code symbols
@@ -72,6 +73,8 @@ export function knowledgeHelp(invocation: 'evolve' = 'evolve') {
 
 Options:
   --root <dir>          Project root (default current directory)
+  --component <name>    Select a configured component for search/code/kb reads
+  --component-context <name>  Confirm the configured task environment (see code roots)
   --scope <scope>       project: project only; global: user knowledge only; local: both (default)
   --kind <kind>         episodic, reference or constraint
   --status <status>     active, deprecated, needs_review or all
@@ -134,6 +137,8 @@ Message files contain an array of {id, role, timestamp, content}. Commands retur
 
 export const knowledgeOptions = {
   root: { type: 'string' },
+  component: { type: 'string' },
+  'component-context': { type: 'string' },
   'wiki-root': { type: 'string' },
   db: { type: 'string' },
   namespace: { type: 'string' },
